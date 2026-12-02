@@ -1,14 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { doc, getDoc } from 'firebase/firestore';
 import {
   CalendarCheck,
   CheckCircle2,
   Clock,
+  ExternalLink,
   FileImage,
+  FileSpreadsheet,
+  FolderOpen,
   GraduationCap,
   LayoutGrid,
   LogOut,
+  RefreshCw,
+  Settings2,
   Shield,
   UserCheck,
   XCircle,
@@ -26,19 +29,31 @@ import {
   computeStudentAttendanceSummary,
   getBangkokNowInfo,
 } from './shared/classroomData';
-import { auth, db, analyticsPromise, testFirestoreConnection } from './firebase';
 import {
+  getAccessToken,
+  googleSignIn,
+  initAuth,
+  logout,
+  subscribeTokenChanges,
+} from './services/googleAuth';
+import {
+  WorkspaceAuthRequiredError,
+  type WorkspaceMetadata,
   buildDefaultAttendanceMap,
+  connectClassroomWorkspace,
+  createNewClassroomSpreadsheet,
+  fetchClassroomFromSheets,
   isTeacherUser,
-  seedBaselineClassroomIfNeeded,
   submitStudentSelfCheckIn,
-  subscribeClassroomCollections,
-} from './services/classroomFirebase';
+} from './services/googleWorkspaceClassroom';
 import { AttendanceCheckinView } from './components/AttendanceCheckinView';
 import { AssignmentsView } from './components/AssignmentsView';
 import { SummaryGradebookView } from './components/SummaryGradebookView';
 import { ScheduleView } from './components/ScheduleView';
 import { TeacherAuthModal } from './components/TeacherAuthModal';
+import { SheetConfigModal } from './components/SheetConfigModal';
+import { GoogleSignInButton } from './components/GoogleSignInButton';
+import { useConfirm } from './components/WorkspaceConfirmModal';
 
 type TabKey = 'attendance' | 'assignments' | 'summary' | 'schedule';
 
@@ -50,20 +65,30 @@ const NAV_TABS: { key: TabKey; label: string; icon: React.FC<{ className?: strin
 ];
 
 export default function App() {
+  const confirm = useConfirm();
+
   const [students, setStudents] = useState<Student[]>(STUDENTS);
   const [assignments, setAssignments] = useState<Assignment[]>(INITIAL_ASSIGNMENTS);
   const [attendance, setAttendance] = useState<Record<string, AttendanceRecord>>(() =>
     buildDefaultAttendanceMap(STUDENTS)
   );
   const [submissions, setSubmissions] = useState<Record<string, Submission>>({});
-  const [firebaseConnected, setFirebaseConnected] = useState(false);
-  const [firebaseWarning, setFirebaseWarning] = useState('');
+
+  const [needsAuth, setNeedsAuth] = useState(true);
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [authEmail, setAuthEmail] = useState<string | null>(null);
+  const [isTeacherEligible, setIsTeacherEligible] = useState(false);
+  const [isTeacher, setIsTeacher] = useState(false);
+
+  const [workspace, setWorkspace] = useState<WorkspaceMetadata | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [workspaceWarning, setWorkspaceWarning] = useState('');
 
   const [activeTab, setActiveTab] = useState<TabKey>('attendance');
   const [selectedStudentId, setSelectedStudentId] = useState<string>('');
-  const [isTeacher, setIsTeacher] = useState(false);
-  const [teacherEmail, setTeacherEmail] = useState<string | null>(null);
   const [showTeacherModal, setShowTeacherModal] = useState(false);
+  const [showSheetConfigModal, setShowSheetConfigModal] = useState(false);
   const [nowBangkok, setNowBangkok] = useState<BangkokNowInfo>(() => getBangkokNowInfo(new Date()));
   const [notification, setNotification] = useState<{
     message: string;
@@ -81,79 +106,100 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [notification]);
 
-  useEffect(() => {
-    void analyticsPromise;
-    let active = true;
-
-    testFirestoreConnection().then((res) => {
-      if (!active) return;
-      if (res.ok) {
-        setFirebaseConnected(true);
-      } else if (res.message) {
-        setFirebaseWarning(res.message);
-      }
-    });
-
-    const unsubDb = subscribeClassroomCollections({
-      onStudents: (list) => {
-        if (!active) return;
-        setStudents(list);
-      },
-      onAssignments: (list) => {
-        if (!active) return;
-        setAssignments(list);
-        setFirebaseConnected(true);
-        setFirebaseWarning('');
-      },
-      onAttendance: (map) => {
-        if (!active) return;
-        setAttendance(map);
-      },
-      onSubmissions: (map) => {
-        if (!active) return;
-        setSubmissions(map);
-      },
-      onError: (err) => {
-        if (!active) return;
-        const msg = err.message || '';
-        if (msg.includes('Missing or insufficient permissions') || msg.includes('permission-denied')) {
-          setFirebaseWarning(
-            'Firestore ยังไม่อนุญาตสิทธิ์อ่าน/เขียน — กรุณานำกติกาจากไฟล์ firestore.rules ไปวางใน Firebase Console > Firestore Database > Rules'
-          );
-        } else {
-          setFirebaseWarning('กำลังทำงานในโหมดข้อมูลเริ่มต้น (ไม่สามารถซิงค์ Firestore ชั่วคราว)');
-        }
-      },
-    });
-
-    const unsubAuth = onAuthStateChanged(auth, async (user) => {
-      if (!active) return;
-      if (!user) {
-        setIsTeacher(false);
-        setTeacherEmail(null);
-        return;
-      }
-      let isAdminDoc = false;
+  const loadWorkspaceAndData = useCallback(
+    async (email: string | null, preferredSheetId?: string | null) => {
+      setSyncing(true);
+      setWorkspaceWarning('');
       try {
-        const snap = await getDoc(doc(db, 'admins', user.uid));
-        isAdminDoc = snap.exists();
-      } catch {
-        isAdminDoc = false;
+        const ws = await connectClassroomWorkspace(preferredSheetId);
+        setWorkspace(ws);
+        const snapshot = await fetchClassroomFromSheets(ws.spreadsheetId);
+        setStudents(snapshot.students);
+        setAssignments(snapshot.assignments);
+        setAttendance(snapshot.attendance);
+        setSubmissions(snapshot.submissions);
+        setLastSyncedAt(getBangkokNowInfo(new Date()).timeHHMMSS);
+
+        const eligible = isTeacherUser(email, ws.isSheetOwner);
+        setIsTeacherEligible(eligible);
+        setIsTeacher(eligible);
+        setNeedsAuth(false);
+      } catch (err) {
+        if (err instanceof WorkspaceAuthRequiredError) {
+          setNeedsAuth(true);
+          setWorkspace(null);
+        } else {
+          const msg = err instanceof Error ? err.message : 'ไม่สามารถเชื่อมต่อ Google Sheets ได้';
+          setWorkspaceWarning(msg);
+        }
+      } finally {
+        setSyncing(false);
       }
-      const allowed = isTeacherUser(user.email, isAdminDoc);
-      setIsTeacher(allowed);
-      setTeacherEmail(allowed ? user.email : null);
-      if (allowed) {
-        void seedBaselineClassroomIfNeeded().catch(() => {});
+    },
+    []
+  );
+
+  const refreshData = useCallback(async () => {
+    if (!workspace?.spreadsheetId) return;
+    setSyncing(true);
+    try {
+      const snapshot = await fetchClassroomFromSheets(workspace.spreadsheetId);
+      setStudents(snapshot.students);
+      setAssignments(snapshot.assignments);
+      setAttendance(snapshot.attendance);
+      setSubmissions(snapshot.submissions);
+      setLastSyncedAt(getBangkokNowInfo(new Date()).timeHHMMSS);
+      setWorkspaceWarning('');
+    } catch (err) {
+      if (err instanceof WorkspaceAuthRequiredError) {
+        setNeedsAuth(true);
+        setWorkspaceWarning(err.message);
+      } else {
+        setWorkspaceWarning(
+          err instanceof Error ? err.message : 'ซิงค์ข้อมูลจาก Google Sheets ไม่สำเร็จ'
+        );
+      }
+    } finally {
+      setSyncing(false);
+    }
+  }, [workspace?.spreadsheetId]);
+
+  useEffect(() => {
+    const unsubAuth = initAuth(
+      (user) => {
+        setAuthEmail(user.email);
+        setNeedsAuth(false);
+        void loadWorkspaceAndData(user.email);
+      },
+      (user) => {
+        setAuthEmail(user?.email ?? null);
+        setNeedsAuth(true);
+        setWorkspace(null);
+        setIsTeacherEligible(false);
+        setIsTeacher(false);
+      }
+    );
+
+    const unsubToken = subscribeTokenChanges((token) => {
+      if (!token) {
+        setNeedsAuth(true);
       }
     });
 
     return () => {
-      active = false;
-      unsubDb();
       unsubAuth();
+      unsubToken();
     };
-  }, []);
+  }, [loadWorkspaceAndData]);
+
+  // Periodic background sync with Google Sheets every 30s while signed in
+  useEffect(() => {
+    if (needsAuth || !workspace?.spreadsheetId) return;
+    const timer = window.setInterval(() => {
+      void refreshData();
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [needsAuth, workspace?.spreadsheetId, refreshData]);
 
   useEffect(() => {
     const interval = window.setInterval(() => {
@@ -161,6 +207,56 @@ export default function App() {
     }, 1000);
     return () => window.clearInterval(interval);
   }, []);
+
+  async function handleGoogleLogin() {
+    setIsLoggingIn(true);
+    try {
+      const { user } = await googleSignIn();
+      setAuthEmail(user.email);
+      setNeedsAuth(false);
+      await loadWorkspaceAndData(user.email);
+      showNotification(`เชื่อมต่อ Google Sheets & Google Drive (${user.email}) แล้ว`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'ไม่สามารถเข้าสู่ระบบด้วย Google ได้';
+      showNotification(msg, 'error');
+    } finally {
+      setIsLoggingIn(false);
+    }
+  }
+
+  async function handleLogout() {
+    await logout();
+    setAuthEmail(null);
+    setNeedsAuth(true);
+    setWorkspace(null);
+    setIsTeacherEligible(false);
+    setIsTeacher(false);
+    showNotification('ออกจากระบบ Google แล้ว', 'success');
+  }
+
+  async function handleConnectSheetId(sheetId: string) {
+    await loadWorkspaceAndData(authEmail, sheetId);
+    showNotification('เชื่อมต่อ Google Sheet ที่เลือกเรียบร้อยแล้ว', 'success');
+  }
+
+  async function handleCreateNewSheet() {
+    setSyncing(true);
+    try {
+      const ws = await createNewClassroomSpreadsheet();
+      setWorkspace(ws);
+      const snapshot = await fetchClassroomFromSheets(ws.spreadsheetId);
+      setStudents(snapshot.students);
+      setAssignments(snapshot.assignments);
+      setAttendance(snapshot.attendance);
+      setSubmissions(snapshot.submissions);
+      setIsTeacherEligible(true);
+      setIsTeacher(true);
+      setLastSyncedAt(getBangkokNowInfo(new Date()).timeHHMMSS);
+      showNotification('สร้างไฟล์ Google Sheet ห้องเรียนใหม่เรียบร้อยแล้ว', 'success');
+    } finally {
+      setSyncing(false);
+    }
+  }
 
   const state: ClassroomStatePayload = useMemo(
     () => ({
@@ -213,28 +309,44 @@ export default function App() {
 
   async function handleQuickCheckIn() {
     if (!selectedStudent) return;
+    const token = await getAccessToken();
+    if (!token || !workspace?.spreadsheetId) {
+      setShowTeacherModal(true);
+      return;
+    }
+
+    const ok = await confirm({
+      title: 'ยืนยันการเช็คชื่อเข้าชุมนุม',
+      description: `ต้องการบันทึกการเช็คชื่อของ ${selectedStudent.name} (${selectedStudent.id}) ลง Google Sheets ใช่หรือไม่?`,
+      details: [
+        nowBangkok.currentWeek
+          ? `สัปดาห์ที่ ${nowBangkok.currentWeek.week} (${nowBangkok.currentWeek.thaiLabel})`
+          : 'ตรวจสอบช่วงเวลาเช็คชื่อ',
+        `เวลาประเทศไทยขณะนี้ ${nowBangkok.timeHHMM} น.`,
+      ],
+      confirmLabel: 'ยืนยันเช็คชื่อ',
+    });
+    if (!ok) return;
+
     setQuickCheckingIn(true);
     try {
-      const msg = await submitStudentSelfCheckIn(selectedStudent.id, students);
+      const msg = await submitStudentSelfCheckIn(
+        workspace.spreadsheetId,
+        selectedStudent.id,
+        students
+      );
+      await refreshData();
       showNotification(msg, 'success');
     } catch (err) {
+      if (err instanceof WorkspaceAuthRequiredError) {
+        setNeedsAuth(true);
+        setShowTeacherModal(true);
+      }
       const raw = err instanceof Error ? err.message : 'ไม่สามารถเช็คชื่อได้';
-      showNotification(
-        raw.includes('permission-denied')
-          ? 'ยังไม่ได้ตั้งค่า Firestore Rules ใน Firebase Console'
-          : raw,
-        'error'
-      );
+      showNotification(raw, 'error');
     } finally {
       setQuickCheckingIn(false);
     }
-  }
-
-  async function handleTeacherLogout() {
-    await signOut(auth);
-    setIsTeacher(false);
-    setTeacherEmail(null);
-    showNotification('ออกจากโหมดครูผู้สอนแล้ว', 'success');
   }
 
   const distinctRooms = useMemo(
@@ -281,25 +393,38 @@ export default function App() {
             ))}
           </nav>
 
-          <div className="shrink-0">
-            {isTeacher ? (
-              <button
-                type="button"
-                onClick={handleTeacherLogout}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-indigo-200 bg-indigo-50/70 px-4 py-2 text-xs font-semibold text-indigo-900 transition-colors hover:bg-indigo-100"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                <span>ออกจากโหมดครู</span>
-              </button>
+          <div className="flex shrink-0 items-center gap-2">
+            {needsAuth ? (
+              <GoogleSignInButton
+                onClick={handleGoogleLogin}
+                disabled={isLoggingIn}
+                label={isLoggingIn ? 'กำลังเชื่อมต่อ...' : 'Sign in with Google'}
+              />
             ) : (
-              <button
-                type="button"
-                onClick={() => setShowTeacherModal(true)}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-gradient-to-r from-slate-900 to-indigo-950 px-4 py-2 text-xs font-semibold text-white shadow-xs transition-opacity hover:opacity-95"
-              >
-                <Shield className="h-3.5 w-3.5" />
-                <span>โหมดครูผู้สอน</span>
-              </button>
+              <>
+                {isTeacherEligible && (
+                  <button
+                    type="button"
+                    onClick={() => setIsTeacher((prev) => !prev)}
+                    className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+                      isTeacher
+                        ? 'border-indigo-200 bg-indigo-50 text-indigo-900 hover:bg-indigo-100'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <Shield className="h-3.5 w-3.5" />
+                    <span>{isTeacher ? 'โหมดครูผู้สอน (เปิดอยู่)' : 'สลับเข้าโหมดครู'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">ออกจาก Google</span>
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -327,9 +452,101 @@ export default function App() {
       </header>
 
       <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6 lg:py-8">
-        {firebaseWarning && (
+        {/* Google Sheets & Google Drive Connection Bar */}
+        {needsAuth ? (
+          <div className="no-print flex flex-col justify-between gap-4 rounded-2xl border border-blue-200 bg-gradient-to-r from-blue-50 via-indigo-50/80 to-cyan-50 p-4 shadow-xs sm:flex-row sm:items-center">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-200 bg-white text-emerald-700 shadow-xs">
+                <FileSpreadsheet className="h-5 w-5" />
+              </div>
+              <div>
+                <div className="text-sm font-bold text-slate-900">
+                  เชื่อมต่อ Google Sheets & Google Drive เพื่อบันทึกข้อมูลทั้งหมด
+                </div>
+                <p className="mt-0.5 text-xs leading-relaxed text-slate-600">
+                  กด Sign in with Google เพื่อเชื่อมต่อกับบัญชีของคุณ สำหรับบันทึกรายชื่อนักเรียน การเช็คชื่อ คะแนน 100 คะแนน และอัปโหลดรูปภาพใบงานลง Google Drive โดยตรง
+                </p>
+              </div>
+            </div>
+            <div className="shrink-0">
+              <GoogleSignInButton
+                onClick={handleGoogleLogin}
+                disabled={isLoggingIn}
+                label={isLoggingIn ? 'กำลังเชื่อมต่อ...' : 'Sign in with Google'}
+              />
+            </div>
+          </div>
+        ) : (
+          <div className="no-print flex flex-col justify-between gap-3 rounded-2xl border border-emerald-200 bg-gradient-to-r from-emerald-50/80 via-white to-sky-50/80 px-4 py-3 shadow-xs sm:flex-row sm:items-center">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-bold text-emerald-800">
+                <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                เชื่อมต่อ Google Sheets & Drive แล้ว
+              </span>
+              {workspace && (
+                <span className="font-medium text-slate-700">
+                  ไฟล์: {workspace.spreadsheetTitle}
+                </span>
+              )}
+              {authEmail && (
+                <span className="text-slate-500">({authEmail})</span>
+              )}
+              {lastSyncedAt && (
+                <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                  ซิงค์ล่าสุด {lastSyncedAt} น.
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={() => void refreshData()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                <span>{syncing ? 'กำลังซิงค์...' : 'ซิงค์ข้อมูล'}</span>
+              </button>
+              {workspace && (
+                <>
+                  <a
+                    href={workspace.spreadsheetUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 transition-colors hover:bg-emerald-100"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>เปิด Sheets</span>
+                  </a>
+                  {workspace.driveFolderUrl && (
+                    <a
+                      href={workspace.driveFolderUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-800 transition-colors hover:bg-blue-100"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      <span>เปิด Drive</span>
+                    </a>
+                  )}
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowSheetConfigModal(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 transition-colors hover:bg-indigo-100"
+              >
+                <Settings2 className="h-3.5 w-3.5" />
+                <span>ตั้งค่า Sheet / แชร์ลิงก์</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {workspaceWarning && (
           <div className="no-print rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs font-medium leading-relaxed text-amber-900 shadow-xs">
-            {firebaseWarning}
+            {workspaceWarning}
           </div>
         )}
 
@@ -372,13 +589,15 @@ export default function App() {
                       ม.5 ห้อง {distinctRooms || '-'} ({students.length} คน)
                     </span>
                     <span aria-hidden="true">·</span>
-                    <span className={firebaseConnected ? 'font-medium text-emerald-700' : 'text-slate-500'}>
-                      {firebaseConnected ? 'เชื่อมต่อ Firebase เรียลไทม์' : 'กำลังเชื่อมต่อ Firebase...'}
+                    <span className={!needsAuth && workspace ? 'font-medium text-emerald-700' : 'text-amber-700'}>
+                      {!needsAuth && workspace
+                        ? 'บันทึกตรงลง Google Sheets & Drive'
+                        : 'รอเข้าสู่ระบบ Google เพื่อบันทึกข้อมูล'}
                     </span>
-                    {teacherEmail && (
+                    {isTeacher && authEmail && (
                       <>
                         <span aria-hidden="true">·</span>
-                        <span className="font-medium text-blue-700">ครูผู้สอน: {teacherEmail}</span>
+                        <span className="font-medium text-blue-700">ครูผู้สอน: {authEmail}</span>
                       </>
                     )}
                   </div>
@@ -551,7 +770,7 @@ export default function App() {
                   คะแนน
                 </div>
                 <div className="mt-0.5 text-xs text-slate-500 tabular-nums">
-                  {assignments.filter((a) => a.isPublished).length} ใบงาน · ส่งภาพเรียลไทม์
+                  {assignments.filter((a) => a.isPublished).length} ใบงาน · Google Drive & Sheets
                 </div>
               </div>
             </div>
@@ -565,6 +784,10 @@ export default function App() {
             selectedStudentId={selectedStudentId}
             onSelectStudent={setSelectedStudentId}
             isTeacher={isTeacher}
+            spreadsheetId={workspace?.spreadsheetId ?? null}
+            attendanceSheetId={workspace?.sheetIds['Attendance']}
+            onRefreshData={refreshData}
+            onRequireAuth={() => setShowTeacherModal(true)}
             onNotify={showNotification}
           />
         )}
@@ -575,6 +798,10 @@ export default function App() {
             selectedStudentId={selectedStudentId}
             onSelectStudent={setSelectedStudentId}
             isTeacher={isTeacher}
+            spreadsheetId={workspace?.spreadsheetId ?? null}
+            driveFolderId={workspace?.driveFolderId ?? null}
+            onRefreshData={refreshData}
+            onRequireAuth={() => setShowTeacherModal(true)}
             onNotify={showNotification}
           />
         )}
@@ -593,6 +820,9 @@ export default function App() {
             state={state}
             nowBangkok={nowBangkok}
             isTeacher={isTeacher}
+            spreadsheetId={workspace?.spreadsheetId ?? null}
+            onRefreshData={refreshData}
+            onRequireAuth={() => setShowTeacherModal(true)}
             onNotify={showNotification}
           />
         )}
@@ -609,7 +839,7 @@ export default function App() {
             </div>
           </div>
           <span className="text-slate-500 tabular-nums">
-            เช็คชื่อทุกวันพฤหัสบดี 14:55–15:50 น. · เกณฑ์เวลาเรียน 80% (20 สัปดาห์) · คะแนนงาน 100 คะแนน
+            บันทึกข้อมูลบน Google Sheets & Google Drive · เช็คชื่อทุกวันพฤหัสบดี 14:55–15:50 น.
           </span>
         </div>
       </footer>
@@ -618,11 +848,20 @@ export default function App() {
         isOpen={showTeacherModal}
         onClose={() => setShowTeacherModal(false)}
         onAuthenticated={(email) => {
-          setIsTeacher(true);
-          setTeacherEmail(email);
-          void seedBaselineClassroomIfNeeded().catch(() => {});
-          showNotification(`เข้าสู่โหมดครูผู้สอน (${email}) เรียบร้อยแล้ว`, 'success');
+          setAuthEmail(email);
+          setNeedsAuth(false);
+          void loadWorkspaceAndData(email);
+          showNotification(`เชื่อมต่อบัญชี Google (${email}) เรียบร้อยแล้ว`, 'success');
         }}
+      />
+
+      <SheetConfigModal
+        isOpen={showSheetConfigModal}
+        onClose={() => setShowSheetConfigModal(false)}
+        workspace={workspace}
+        onConnectSheetId={handleConnectSheetId}
+        onCreateNewSheet={handleCreateNewSheet}
+        onNotify={showNotification}
       />
     </div>
   );

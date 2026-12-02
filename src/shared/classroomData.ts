@@ -55,6 +55,7 @@ export interface Submission {
   answers: Record<string, string>;
   promptText: string;
   imageUrl: string | null;
+  driveFileId?: string | null;
   imageOriginalName: string | null;
   score: number | null;
   feedback: string;

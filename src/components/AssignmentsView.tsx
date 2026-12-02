@@ -18,16 +18,23 @@ import {
   type Submission,
 } from '../shared/classroomData';
 import {
+  WorkspaceAuthRequiredError,
   submitStudentWorksheet,
   teacherCreateAssignment,
   teacherGradeSubmission,
-} from '../services/classroomFirebase';
+} from '../services/googleWorkspaceClassroom';
+import { DriveImage } from './DriveImage';
+import { useConfirm } from './WorkspaceConfirmModal';
 
 interface AssignmentsViewProps {
   state: ClassroomStatePayload;
   selectedStudentId: string;
   onSelectStudent: (studentId: string) => void;
   isTeacher: boolean;
+  spreadsheetId: string | null;
+  driveFolderId: string | null;
+  onRefreshData: () => Promise<void>;
+  onRequireAuth: () => void;
   onNotify: (msg: string, tone: 'success' | 'error') => void;
 }
 
@@ -84,11 +91,8 @@ async function prepareImageFile(file: File): Promise<{ compressedFile: File; pre
   });
 }
 
-function extractFirebaseErrMessage(err: unknown, fallback: string): string {
+function extractWorkspaceErrMessage(err: unknown, fallback: string): string {
   const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes('Missing or insufficient permissions') || raw.includes('permission-denied')) {
-    return 'ยังไม่ได้ตั้งค่า Firestore Rules ใน Firebase Console (กรุณานำไฟล์ firestore.rules ไปวางในโปรเจกต์ devpwk-a0115-459302)';
-  }
   return raw || fallback;
 }
 
@@ -97,8 +101,13 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
   selectedStudentId,
   onSelectStudent,
   isTeacher,
+  spreadsheetId,
+  driveFolderId,
+  onRefreshData,
+  onRequireAuth,
   onNotify,
 }) => {
+  const confirm = useConfirm();
   const publishedAssignments = useMemo(
     () => state.assignments.filter((a) => isTeacher || a.isPublished),
     [state.assignments, isTeacher]
@@ -116,7 +125,11 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
   const [pendingUploadFile, setPendingUploadFile] = useState<File | null>(null);
   const [pendingFileName, setPendingFileName] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
-  const [lightboxImage, setLightboxImage] = useState<{ url: string; title: string } | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<{
+    url: string;
+    driveFileId?: string | null;
+    title: string;
+  } | null>(null);
 
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newTitle, setNewTitle] = useState('');
@@ -222,10 +235,33 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
       onNotify('กรุณาเลือกชื่อนักเรียนก่อนส่งใบงาน', 'error');
       return;
     }
+    if (!spreadsheetId) {
+      onRequireAuth();
+      return;
+    }
+
+    const studentName =
+      state.students.find((s) => s.id === selectedStudentId)?.name ?? selectedStudentId;
+    const ok = await confirm({
+      title: existingSubmission
+        ? 'ยืนยันอัปเดตงานลง Google Drive & Google Sheets'
+        : 'ยืนยันส่งใบงานลง Google Drive & Google Sheets',
+      description: `ต้องการบันทึก${activeAssignment.title} ของ ${studentName} หรือไม่?`,
+      details: [
+        pendingUploadFile
+          ? `อัปโหลดไฟล์ภาพ "${pendingUploadFile.name}" ไปยัง Google Drive`
+          : 'ใช้ไฟล์ภาพเดิมใน Google Drive และอัปเดตข้อความใน Google Sheets',
+        'บันทึกข้อมูลคำตอบและ Prompt ลงในแท็บ Submissions ของ Google Sheets',
+      ],
+      confirmLabel: existingSubmission ? 'ยืนยันอัปเดตงาน' : 'ยืนยันส่งใบงาน',
+    });
+    if (!ok) return;
 
     setSubmitting(true);
     try {
       const msg = await submitStudentWorksheet({
+        spreadsheetId,
+        driveFolderId,
         studentId: selectedStudentId,
         studentsList: state.students,
         assignment: activeAssignment,
@@ -234,10 +270,12 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
         imageFile: pendingUploadFile,
         existingSubmission,
       });
+      await onRefreshData();
       setPendingUploadFile(null);
       onNotify(msg, 'success');
     } catch (err) {
-      onNotify(extractFirebaseErrMessage(err, 'ส่งใบงานไม่สำเร็จ'), 'error');
+      if (err instanceof WorkspaceAuthRequiredError) onRequireAuth();
+      onNotify(extractWorkspaceErrMessage(err, 'ส่งใบงานไม่สำเร็จ'), 'error');
     } finally {
       setSubmitting(false);
     }
@@ -245,6 +283,10 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
 
   async function handleSaveGrade(studentId: string, assignment: Assignment) {
     if (!isTeacher) return;
+    if (!spreadsheetId) {
+      onRequireAuth();
+      return;
+    }
     const key = `${assignment.id}_${studentId}`;
     const existing = state.submissions[key];
     const draft = gradeDrafts[key] ?? {
@@ -252,18 +294,31 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
       feedback: existing?.feedback ?? '',
     };
 
+    const studentName = state.students.find((s) => s.id === studentId)?.name ?? studentId;
+    const ok = await confirm({
+      title: 'ยืนยันบันทึกคะแนนลง Google Sheets',
+      description: `ต้องการบันทึกคะแนน ${
+        draft.score === '' ? 'ว่าง (ยังไม่ให้คะแนน)' : `${draft.score}/${assignment.maxScore}`
+      } ให้ ${studentName} สำหรับ ${assignment.title} ใช่หรือไม่?`,
+      confirmLabel: 'บันทึกคะแนน',
+    });
+    if (!ok) return;
+
     setSavingGradeKey(key);
     try {
       await teacherGradeSubmission({
+        spreadsheetId,
         assignment,
         studentId,
         score: draft.score === '' ? null : Number(draft.score),
         feedback: draft.feedback,
         existingSubmission: existing,
       });
-      onNotify('บันทึกคะแนนและข้อเสนอแนะลง Firebase เรียบร้อยแล้ว', 'success');
+      await onRefreshData();
+      onNotify('บันทึกคะแนนและข้อเสนอแนะลง Google Sheets เรียบร้อยแล้ว', 'success');
     } catch (err) {
-      onNotify(extractFirebaseErrMessage(err, 'บันทึกคะแนนไม่สำเร็จ'), 'error');
+      if (err instanceof WorkspaceAuthRequiredError) onRequireAuth();
+      onNotify(extractWorkspaceErrMessage(err, 'บันทึกคะแนนไม่สำเร็จ'), 'error');
     } finally {
       setSavingGradeKey(null);
     }
@@ -272,10 +327,23 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
   async function handleCreateAssignment(e: React.FormEvent) {
     e.preventDefault();
     if (!isTeacher) return;
+    if (!spreadsheetId) {
+      onRequireAuth();
+      return;
+    }
+
+    const ok = await confirm({
+      title: 'ยืนยันเพิ่มใบงานใหม่ลง Google Sheets',
+      description: `ต้องการสร้างใบงาน "${newTitle.trim()}" (${newMaxScore} คะแนน) ลงในแท็บ Assignments ของ Google Sheets ใช่หรือไม่?`,
+      confirmLabel: 'สร้างและเผยแพร่ใบงาน',
+    });
+    if (!ok) return;
+
     setCreatingAssignment(true);
     try {
       const nextOrder = state.assignments.reduce((max, a) => Math.max(max, a.order), 0) + 1;
       const created = await teacherCreateAssignment({
+        spreadsheetId,
         nextOrder,
         title: newTitle,
         subtitle: newSubtitle,
@@ -283,6 +351,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
         samplePrompt: newSamplePrompt,
         maxScore: Number(newMaxScore) || 20,
       });
+      await onRefreshData();
       setActiveAssignmentId(created.id);
       setNewTitle('');
       setNewSubtitle('');
@@ -290,9 +359,10 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
       setNewSamplePrompt('');
       setNewMaxScore('20');
       setShowCreateModal(false);
-      onNotify('มอบหมายใบงานใหม่ลง Firebase แบบเรียลไทม์แล้ว', 'success');
+      onNotify('มอบหมายใบงานใหม่ลง Google Sheets เรียบร้อยแล้ว', 'success');
     } catch (err) {
-      onNotify(extractFirebaseErrMessage(err, 'สร้างใบงานไม่สำเร็จ'), 'error');
+      if (err instanceof WorkspaceAuthRequiredError) onRequireAuth();
+      onNotify(extractWorkspaceErrMessage(err, 'สร้างใบงานไม่สำเร็จ'), 'error');
     } finally {
       setCreatingAssignment(false);
     }
@@ -306,7 +376,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
             <div>
               <h2 className="text-base font-bold text-slate-900">รายการใบงานทั้งหมด</h2>
               <p className="text-xs text-slate-500">
-                รวม {publishedAssignments.reduce((acc, a) => acc + a.maxScore, 0)} คะแนน · บันทึกลง Firebase เรียลไทม์
+                รวม {publishedAssignments.reduce((acc, a) => acc + a.maxScore, 0)} คะแนน · บันทึกลง Google Sheets & Drive
               </p>
             </div>
             {isTeacher && (
@@ -453,7 +523,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
                 <div>
                   <h4 className="text-base font-bold text-slate-900">ส่งใบงานพร้อมแนบไฟล์ภาพ</h4>
                   <p className="text-xs text-slate-500">
-                    เลือกชื่อตนเอง กรอกรายละเอียด Prompt และอัปโหลดภาพผลงานลง Firebase
+                    เลือกชื่อตนเอง กรอกรายละเอียด Prompt และอัปโหลดภาพผลงานลง Google Drive
                   </p>
                 </div>
                 {existingSubmission && (
@@ -593,10 +663,10 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
                 {imagePreviewUrl ? (
                   <div className="mt-2 overflow-hidden rounded-lg border border-slate-200 bg-slate-50">
                     <div className="relative flex max-h-80 items-center justify-center bg-slate-900/5 p-2">
-                      <img
+                      <DriveImage
                         src={imagePreviewUrl}
+                        driveFileId={!pendingUploadFile ? existingSubmission?.driveFileId : null}
                         alt="ตัวอย่างภาพผลงานที่แนบ"
-                        referrerPolicy="no-referrer"
                         className="max-h-72 rounded object-contain"
                       />
                     </div>
@@ -656,7 +726,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
                     ผลงานนักเรียนที่ส่งแล้ว — ใบงานที่ {activeAssignment.order}
                   </h4>
                   <p className="text-xs text-slate-500">
-                    ซิงค์ข้อมูลจาก Firebase Firestore แบบเรียลไทม์ ({submittedCount}/{state.students.length} คน)
+                    ซิงค์ข้อมูลจาก Google Sheets และรูปภาพจาก Google Drive ({submittedCount}/{state.students.length} คน)
                   </p>
                 </div>
               </div>
@@ -686,15 +756,16 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
                             onClick={() =>
                               setLightboxImage({
                                 url: submission.imageUrl!,
+                                driveFileId: submission.driveFileId,
                                 title: `${student.name} — ${activeAssignment.title}`,
                               })
                             }
                             className="group relative h-44 w-full overflow-hidden bg-slate-100"
                           >
-                            <img
+                            <DriveImage
                               src={submission.imageUrl}
+                              driveFileId={submission.driveFileId}
                               alt={`ผลงานของ ${student.name}`}
-                              referrerPolicy="no-referrer"
                               className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
                             />
                             <span className="absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-md bg-slate-900/75 px-2 py-1 text-[11px] font-medium text-white">
@@ -820,10 +891,10 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
               </button>
             </div>
             <div className="bg-slate-900/5 p-3">
-              <img
+              <DriveImage
                 src={lightboxImage.url}
+                driveFileId={lightboxImage.driveFileId}
                 alt={lightboxImage.title}
-                referrerPolicy="no-referrer"
                 className="max-h-[75vh] w-auto rounded object-contain"
               />
             </div>

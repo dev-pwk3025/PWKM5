@@ -14,6 +14,7 @@ import {
   type Student,
   computeStudentAttendanceSummary,
 } from '../shared/classroomData';
+import { DriveImage } from './DriveImage';
 
 interface SummaryGradebookViewProps {
   state: ClassroomStatePayload;
@@ -491,10 +492,10 @@ export const SummaryGradebookView: React.FC<SummaryGradebookViewProps> = ({
                             className="flex flex-col gap-3 rounded-lg border border-slate-200 p-3.5 sm:flex-row sm:items-center"
                           >
                             {sub?.imageUrl ? (
-                              <img
+                              <DriveImage
                                 src={sub.imageUrl}
+                                driveFileId={sub.driveFileId}
                                 alt={a.title}
-                                referrerPolicy="no-referrer"
                                 className="h-20 w-28 shrink-0 rounded border border-slate-200 object-cover"
                               />
                             ) : (

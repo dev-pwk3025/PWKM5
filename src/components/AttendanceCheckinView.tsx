@@ -19,13 +19,15 @@ import {
   computeStudentAttendanceSummary,
 } from '../shared/classroomData';
 import {
+  WorkspaceAuthRequiredError,
   submitStudentSelfCheckIn,
   teacherBulkSetWeekAttendance,
   teacherClearAttendance,
   teacherDeleteStudent,
   teacherSaveStudent,
   teacherSetAttendance,
-} from '../services/classroomFirebase';
+} from '../services/googleWorkspaceClassroom';
+import { useConfirm } from './WorkspaceConfirmModal';
 
 interface AttendanceCheckinViewProps {
   state: ClassroomStatePayload;
@@ -33,14 +35,15 @@ interface AttendanceCheckinViewProps {
   selectedStudentId: string;
   onSelectStudent: (studentId: string) => void;
   isTeacher: boolean;
+  spreadsheetId: string | null;
+  attendanceSheetId?: number;
+  onRefreshData: () => Promise<void>;
+  onRequireAuth: () => void;
   onNotify: (msg: string, tone: 'success' | 'error') => void;
 }
 
-function extractFirebaseErrMessage(err: unknown, fallback: string): string {
+function extractWorkspaceErrMessage(err: unknown, fallback: string): string {
   const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes('Missing or insufficient permissions') || raw.includes('permission-denied')) {
-    return 'ยังไม่ได้ตั้งค่า Firestore Rules ใน Firebase Console (กรุณานำไฟล์ firestore.rules ไปวางในโปรเจกต์ devpwk-a0115-459302)';
-  }
   return raw || fallback;
 }
 
@@ -50,8 +53,13 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
   selectedStudentId,
   onSelectStudent,
   isTeacher,
+  spreadsheetId,
+  attendanceSheetId,
+  onRefreshData,
+  onRequireAuth,
   onNotify,
 }) => {
+  const confirm = useConfirm();
   const [roomFilter, setRoomFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [checkingStudentId, setCheckingStudentId] = useState<string | null>(null);
@@ -104,12 +112,29 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
   async function handleSelfCheckIn(student: Student) {
     onSelectStudent(student.id);
+    if (!spreadsheetId) {
+      onRequireAuth();
+      return;
+    }
+    const ok = await confirm({
+      title: 'ยืนยันการเช็คชื่อเข้าชุมนุม',
+      description: `ต้องการบันทึกเวลาเช็คชื่อของ ${student.name} (${student.id}) ลงใน Google Sheets ใช่หรือไม่?`,
+      details: [
+        `สัปดาห์ที่ ${displayWeekObj.week} (${displayWeekObj.thaiLabel})`,
+        `เวลาประเทศไทยขณะนี้ ${nowBangkok.timeHHMM} น.`,
+      ],
+      confirmLabel: 'ยืนยันเช็คชื่อ',
+    });
+    if (!ok) return;
+
     setCheckingStudentId(student.id);
     try {
-      const msg = await submitStudentSelfCheckIn(student.id, state.students);
+      const msg = await submitStudentSelfCheckIn(spreadsheetId, student.id, state.students);
+      await onRefreshData();
       onNotify(msg, 'success');
     } catch (err) {
-      onNotify(extractFirebaseErrMessage(err, 'ไม่สามารถเช็คชื่อได้'), 'error');
+      if (err instanceof WorkspaceAuthRequiredError) onRequireAuth();
+      onNotify(extractWorkspaceErrMessage(err, 'ไม่สามารถเช็คชื่อได้'), 'error');
     } finally {
       setCheckingStudentId(null);
     }
@@ -121,15 +146,30 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
     nextStatus: 'present' | 'absent'
   ) {
     if (!isTeacher) return;
+    if (!spreadsheetId) {
+      onRequireAuth();
+      return;
+    }
+    const ok = await confirm({
+      title: 'ยืนยันแก้ไขสถานะการเข้าเรียนใน Google Sheets',
+      description: `ต้องการบันทึกสถานะ "${
+        nextStatus === 'present' ? 'มาเรียน' : 'ขาด / ไม่เข้าชุมนุม'
+      }" ให้ ${student.name} ในสัปดาห์ที่ ${week} ใช่หรือไม่?`,
+      confirmLabel: 'บันทึกการแก้ไข',
+    });
+    if (!ok) return;
+
     setCheckingStudentId(student.id);
     try {
-      await teacherSetAttendance(student.id, week, nextStatus);
+      await teacherSetAttendance(spreadsheetId, student.id, week, nextStatus);
+      await onRefreshData();
       onNotify(
-        `บันทึก "${nextStatus === 'present' ? 'มาเรียน' : 'ขาด'}" ให้ ${student.name} (สัปดาห์ที่ ${week}) แล้ว`,
+        `บันทึก "${nextStatus === 'present' ? 'มาเรียน' : 'ขาด'}" ให้ ${student.name} (สัปดาห์ที่ ${week}) ลง Google Sheets แล้ว`,
         'success'
       );
     } catch (err) {
-      onNotify(extractFirebaseErrMessage(err, 'เกิดข้อผิดพลาดในการบันทึกข้อมูล'), 'error');
+      if (err instanceof WorkspaceAuthRequiredError) onRequireAuth();
+      onNotify(extractWorkspaceErrMessage(err, 'เกิดข้อผิดพลาดในการบันทึกข้อมูล'), 'error');
     } finally {
       setCheckingStudentId(null);
     }
@@ -137,12 +177,26 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
   async function handleTeacherClearWeek(student: Student, week: number) {
     if (!isTeacher) return;
+    if (!spreadsheetId) {
+      onRequireAuth();
+      return;
+    }
+    const ok = await confirm({
+      title: 'ยืนยันลบแถวบันทึกสัปดาห์ใน Google Sheets',
+      description: `ต้องการรีเซ็ตสถานะการเช็คชื่อสัปดาห์ที่ ${week} ของ ${student.name} ออกจาก Google Sheets ใช่หรือไม่?`,
+      confirmLabel: 'รีเซ็ตสถานะ',
+      tone: 'danger',
+    });
+    if (!ok) return;
+
     setCheckingStudentId(student.id);
     try {
-      await teacherClearAttendance(student.id, week);
+      await teacherClearAttendance(spreadsheetId, attendanceSheetId, student.id, week);
+      await onRefreshData();
       onNotify(`ล้างสถานะสัปดาห์ที่ ${week} ของ ${student.name} แล้ว`, 'success');
     } catch (err) {
-      onNotify(extractFirebaseErrMessage(err, 'ไม่สามารถล้างสถานะได้'), 'error');
+      if (err instanceof WorkspaceAuthRequiredError) onRequireAuth();
+      onNotify(extractWorkspaceErrMessage(err, 'ไม่สามารถล้างสถานะได้'), 'error');
     } finally {
       setCheckingStudentId(null);
     }
@@ -150,15 +204,37 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
   async function handleBulkMarkWeek(status: 'present' | 'absent') {
     if (!isTeacher || filteredStudents.length === 0) return;
+    if (!spreadsheetId) {
+      onRequireAuth();
+      return;
+    }
+    const ok = await confirm({
+      title: 'ยืนยันบันทึกการเข้าเรียนแบบกลุ่มลง Google Sheets',
+      description: `ต้องการอัปเดตสถานะสัปดาห์ที่ ${displayWeekObj.week} (${displayWeekObj.thaiLabel}) เป็น "${
+        status === 'present' ? 'มาเรียน' : 'ขาด / ไม่เข้าชุมนุม'
+      }" สำหรับนักเรียน ${filteredStudents.length} คนในมุมมองนี้ใช่หรือไม่?`,
+      confirmLabel: `บันทึกทั้งหมด ${filteredStudents.length} คน`,
+      tone: status === 'absent' ? 'danger' : 'primary',
+    });
+    if (!ok) return;
+
     setBulkBusy(true);
     try {
-      await teacherBulkSetWeekAttendance(filteredStudents, displayWeekObj.week, status);
+      await teacherBulkSetWeekAttendance(
+        spreadsheetId,
+        state.attendance,
+        filteredStudents,
+        displayWeekObj.week,
+        status
+      );
+      await onRefreshData();
       onNotify(
-        `บันทึก "${status === 'present' ? 'มาเรียน' : 'ขาด'}" ให้ ${filteredStudents.length} คน ในสัปดาห์ที่ ${displayWeekObj.week} แล้ว`,
+        `บันทึก "${status === 'present' ? 'มาเรียน' : 'ขาด'}" ให้ ${filteredStudents.length} คน ในสัปดาห์ที่ ${displayWeekObj.week} ลง Google Sheets แล้ว`,
         'success'
       );
     } catch (err) {
-      onNotify(extractFirebaseErrMessage(err, 'บันทึกแบบกลุ่มไม่สำเร็จ'), 'error');
+      if (err instanceof WorkspaceAuthRequiredError) onRequireAuth();
+      onNotify(extractWorkspaceErrMessage(err, 'บันทึกแบบกลุ่มไม่สำเร็จ'), 'error');
     } finally {
       setBulkBusy(false);
     }
@@ -190,9 +266,26 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
   async function handleSaveStudentForm(e: React.FormEvent) {
     e.preventDefault();
+    if (!spreadsheetId) {
+      onRequireAuth();
+      return;
+    }
+    const ok = await confirm({
+      title: editingPreviousId
+        ? 'ยืนยันแก้ไขข้อมูลนักเรียนใน Google Sheets'
+        : 'ยืนยันเพิ่มนักเรียนใหม่ลง Google Sheets',
+      description: editingPreviousId
+        ? `ต้องการอัปเดตข้อมูลของ "${formName.trim()}" (รหัส ${formId.trim()}) ในแท็บ Students ใช่หรือไม่?`
+        : `ต้องการเพิ่มรายชื่อ "${formName.trim()}" (รหัส ${formId.trim()}) ลงในแท็บ Students ของ Google Sheets ใช่หรือไม่?`,
+      confirmLabel: 'บันทึกลง Google Sheets',
+    });
+    if (!ok) return;
+
     setSavingStudent(true);
     try {
       await teacherSaveStudent(
+        spreadsheetId,
+        state.students,
         {
           order: Number(formOrder) || 1,
           id: formId.trim(),
@@ -203,15 +296,17 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
         },
         editingPreviousId
       );
+      await onRefreshData();
       setStudentFormOpen(false);
       onNotify(
         editingPreviousId
-          ? `แก้ไขข้อมูล ${formName.trim()} เรียบร้อยแล้ว`
-          : `เพิ่มนักเรียน ${formName.trim()} เรียบร้อยแล้ว`,
+          ? `แก้ไขข้อมูล ${formName.trim()} ลง Google Sheets เรียบร้อยแล้ว`
+          : `เพิ่มนักเรียน ${formName.trim()} ลง Google Sheets เรียบร้อยแล้ว`,
         'success'
       );
     } catch (err) {
-      onNotify(extractFirebaseErrMessage(err, 'บันทึกข้อมูลนักเรียนไม่สำเร็จ'), 'error');
+      if (err instanceof WorkspaceAuthRequiredError) onRequireAuth();
+      onNotify(extractWorkspaceErrMessage(err, 'บันทึกข้อมูลนักเรียนไม่สำเร็จ'), 'error');
     } finally {
       setSavingStudent(false);
     }
@@ -219,16 +314,22 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
   async function handleConfirmDeleteStudent() {
     if (!deleteTarget) return;
+    if (!spreadsheetId) {
+      onRequireAuth();
+      return;
+    }
     setDeletingStudent(true);
     try {
-      await teacherDeleteStudent(deleteTarget.id);
+      await teacherDeleteStudent(spreadsheetId, state.students, deleteTarget.id);
+      await onRefreshData();
       if (selectedStudentId === deleteTarget.id) {
         onSelectStudent('');
       }
-      onNotify(`ลบรายชื่อ ${deleteTarget.name} เรียบร้อยแล้ว`, 'success');
+      onNotify(`ลบรายชื่อ ${deleteTarget.name} ออกจาก Google Sheets เรียบร้อยแล้ว`, 'success');
       setDeleteTarget(null);
     } catch (err) {
-      onNotify(extractFirebaseErrMessage(err, 'ลบรายชื่อไม่สำเร็จ'), 'error');
+      if (err instanceof WorkspaceAuthRequiredError) onRequireAuth();
+      onNotify(extractWorkspaceErrMessage(err, 'ลบรายชื่อไม่สำเร็จ'), 'error');
     } finally {
       setDeletingStudent(false);
     }
