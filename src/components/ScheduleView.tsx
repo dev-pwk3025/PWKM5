@@ -6,16 +6,17 @@ import {
   CHECKIN_END_MINUTES,
 } from '../shared/classroomData';
 import {
-  WorkspaceAuthRequiredError,
-  teacherSetAttendance,
-} from '../services/googleWorkspaceClassroom';
+  type ClassroomConnectionContext,
+  setAttendanceAction,
+} from '../services/classroomStorage';
+import { WorkspaceAuthRequiredError } from '../services/googleWorkspaceClassroom';
 import { useConfirm } from './WorkspaceConfirmModal';
 
 interface ScheduleViewProps {
   state: ClassroomStatePayload;
   nowBangkok: BangkokNowInfo;
   isTeacher?: boolean;
-  spreadsheetId: string | null;
+  connectionCtx: ClassroomConnectionContext | null;
   onRefreshData: () => Promise<void>;
   onRequireAuth: () => void;
   onNotify?: (msg: string, tone: 'success' | 'error') => void;
@@ -25,7 +26,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   state,
   nowBangkok,
   isTeacher = false,
-  spreadsheetId,
+  connectionCtx,
   onRefreshData,
   onRequireAuth,
   onNotify,
@@ -40,7 +41,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     currentlyPresent: boolean
   ) {
     if (!isTeacher) return;
-    if (!spreadsheetId) {
+    if (!connectionCtx) {
       onRequireAuth();
       return;
     }
@@ -58,7 +59,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     const cellKey = `${studentId}_${week}`;
     setUpdatingCell(cellKey);
     try {
-      await teacherSetAttendance(spreadsheetId, studentId, week, nextStatus);
+      await setAttendanceAction(connectionCtx, studentId, week, nextStatus);
       await onRefreshData();
       onNotify?.(
         `อัปเดต ${studentName} สัปดาห์ที่ ${week} เป็น "${nextStatus === 'present' ? 'มาเรียน' : 'ขาด'}" ลง Google Sheets แล้ว`,

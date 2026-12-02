@@ -13,6 +13,42 @@ export const SCOPES = [
   'https://www.googleapis.com/auth/drive.file',
 ] as const;
 
+const STORAGE_KEY_CUSTOM_GIS_CLIENT_ID = 'ai_classroom_google_client_id';
+
+export class UnauthorizedDomainError extends Error {
+  hostname: string;
+  constructor(hostname: string) {
+    super(
+      `โดเมน ${hostname} ยังไม่ได้รับสิทธิ์เข้าสู่ระบบ Google โดยตรง — แนะนำให้เชื่อมต่อผ่าน Google Apps Script (ใช้ได้ทุกโดเมนโดยไม่ต้องใช้ Firebase) หรือระบุ Google OAuth Client ID ของคุณเอง`
+    );
+    this.name = 'UnauthorizedDomainError';
+    this.hostname = hostname;
+  }
+}
+
+export function getCustomGoogleClientId(): string | null {
+  try {
+    const envId = (import.meta.env.VITE_GOOGLE_CLIENT_ID || '').trim();
+    if (envId) return envId;
+    const stored = localStorage.getItem(STORAGE_KEY_CUSTOM_GIS_CLIENT_ID);
+    return stored?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCustomGoogleClientId(clientId: string | null): void {
+  try {
+    if (clientId && clientId.trim()) {
+      localStorage.setItem(STORAGE_KEY_CUSTOM_GIS_CLIENT_ID, clientId.trim());
+    } else {
+      localStorage.removeItem(STORAGE_KEY_CUSTOM_GIS_CLIENT_ID);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 
@@ -27,6 +63,7 @@ provider.setCustomParameters({
 // Strict in-memory caching only — never persist access tokens in localStorage/sessionStorage
 let isSigningIn = false;
 let cachedAccessToken: string | null = null;
+let cachedGisEmail: string | null = null;
 const tokenListeners = new Set<(token: string | null) => void>();
 
 function notifyTokenListeners(token: string | null) {
@@ -43,26 +80,122 @@ export function subscribeTokenChanges(listener: (token: string | null) => void):
 }
 
 export function initAuth(
-  onAuthSuccess?: (user: User, token: string) => void,
-  onAuthFailure?: (user: User | null) => void
+  onAuthSuccess?: (email: string | null, token: string) => void,
+  onAuthFailure?: (email: string | null) => void
 ) {
   return onAuthStateChanged(auth, (user: User | null) => {
+    if (cachedAccessToken && cachedGisEmail) {
+      onAuthSuccess?.(cachedGisEmail, cachedAccessToken);
+      return;
+    }
     if (user) {
       if (cachedAccessToken) {
-        onAuthSuccess?.(user, cachedAccessToken);
+        onAuthSuccess?.(user.email, cachedAccessToken);
       } else if (!isSigningIn) {
         cachedAccessToken = null;
-        onAuthFailure?.(user);
+        onAuthFailure?.(user.email);
       }
     } else {
-      cachedAccessToken = null;
-      notifyTokenListeners(null);
-      onAuthFailure?.(null);
+      if (!cachedGisEmail) {
+        cachedAccessToken = null;
+        notifyTokenListeners(null);
+        onAuthFailure?.(null);
+      }
     }
   });
 }
 
-export async function googleSignIn(): Promise<{ user: User; accessToken: string }> {
+function loadGisScript(): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if ((window as unknown as { google?: { accounts?: { oauth2?: unknown } } }).google?.accounts?.oauth2) {
+      resolve();
+      return;
+    }
+    const existing = document.querySelector<HTMLScriptElement>('script[data-gis-client="true"]');
+    if (existing) {
+      existing.addEventListener('load', () => resolve());
+      existing.addEventListener('error', () => reject(new Error('โหลด Google Identity Services ไม่สำเร็จ')));
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.dataset.gisClient = 'true';
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error('โหลด Google Identity Services ไม่สำเร็จ'));
+    document.head.appendChild(script);
+  });
+}
+
+async function signInWithPureGis(clientId: string): Promise<{ email: string | null; accessToken: string }> {
+  await loadGisScript();
+  const googleObj = (
+    window as unknown as {
+      google?: {
+        accounts?: {
+          oauth2?: {
+            initTokenClient: (cfg: {
+              client_id: string;
+              scope: string;
+              callback: (resp: { access_token?: string; error?: string; error_description?: string }) => void;
+            }) => { requestAccessToken: (opts?: { prompt?: string }) => void };
+          };
+        };
+      };
+    }
+  ).google;
+
+  const oauth2 = googleObj?.accounts?.oauth2;
+  if (!oauth2) {
+    throw new Error('ไม่สามารถเริ่มต้น Google Identity Services ได้');
+  }
+
+  const token = await new Promise<string>((resolve, reject) => {
+    const client = oauth2.initTokenClient({
+      client_id: clientId,
+      scope: [...SCOPES, 'https://www.googleapis.com/auth/userinfo.email'].join(' '),
+      callback: (resp) => {
+        if (resp.error || !resp.access_token) {
+          reject(new Error(resp.error_description || resp.error || 'การขอสิทธิ์ Google ไม่สำเร็จ'));
+          return;
+        }
+        resolve(resp.access_token);
+      },
+    });
+    client.requestAccessToken({ prompt: 'consent' });
+  });
+
+  let email: string | null = null;
+  try {
+    const infoRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (infoRes.ok) {
+      const info = (await infoRes.json()) as { email?: string };
+      email = info.email ?? null;
+    }
+  } catch {
+    email = null;
+  }
+
+  cachedAccessToken = token;
+  cachedGisEmail = email ?? 'ผู้ใช้งาน Google';
+  notifyTokenListeners(token);
+  return { email: cachedGisEmail, accessToken: token };
+}
+
+export async function googleSignIn(): Promise<{ email: string | null; accessToken: string }> {
+  const customClientId = getCustomGoogleClientId();
+  if (customClientId) {
+    try {
+      isSigningIn = true;
+      return await signInWithPureGis(customClientId);
+    } finally {
+      isSigningIn = false;
+    }
+  }
+
   try {
     isSigningIn = true;
     const result = await signInWithPopup(auth, provider);
@@ -71,8 +204,18 @@ export async function googleSignIn(): Promise<{ user: User; accessToken: string 
       throw new Error('ไม่ได้รับสิทธิ์เข้าถึง Google Sheets และ Google Drive จากบัญชี Google');
     }
     cachedAccessToken = credential.accessToken;
+    cachedGisEmail = null;
     notifyTokenListeners(cachedAccessToken);
-    return { user: result.user, accessToken: cachedAccessToken };
+    return { email: result.user.email, accessToken: cachedAccessToken };
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'auth/unauthorized-domain') {
+      throw new UnauthorizedDomainError(window.location.hostname);
+    }
+    if (code === 'auth/popup-closed-by-user') {
+      throw new Error('ปิดหน้าต่างเข้าสู่ระบบก่อนเสร็จสิ้น');
+    }
+    throw err;
   } finally {
     isSigningIn = false;
   }
@@ -84,11 +227,17 @@ export async function getAccessToken(): Promise<string | null> {
 
 export function clearCachedAccessToken(): void {
   cachedAccessToken = null;
+  cachedGisEmail = null;
   notifyTokenListeners(null);
 }
 
 export async function logout(): Promise<void> {
-  await auth.signOut();
+  try {
+    await auth.signOut();
+  } catch {
+    // ignore if pure GIS mode
+  }
   cachedAccessToken = null;
+  cachedGisEmail = null;
   notifyTokenListeners(null);
 }

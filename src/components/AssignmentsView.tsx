@@ -18,11 +18,12 @@ import {
   type Submission,
 } from '../shared/classroomData';
 import {
-  WorkspaceAuthRequiredError,
-  submitStudentWorksheet,
-  teacherCreateAssignment,
-  teacherGradeSubmission,
-} from '../services/googleWorkspaceClassroom';
+  type ClassroomConnectionContext,
+  createAssignmentAction,
+  gradeSubmissionAction,
+  submitWorksheetAction,
+} from '../services/classroomStorage';
+import { WorkspaceAuthRequiredError } from '../services/googleWorkspaceClassroom';
 import { DriveImage } from './DriveImage';
 import { useConfirm } from './WorkspaceConfirmModal';
 
@@ -31,8 +32,7 @@ interface AssignmentsViewProps {
   selectedStudentId: string;
   onSelectStudent: (studentId: string) => void;
   isTeacher: boolean;
-  spreadsheetId: string | null;
-  driveFolderId: string | null;
+  connectionCtx: ClassroomConnectionContext | null;
   onRefreshData: () => Promise<void>;
   onRequireAuth: () => void;
   onNotify: (msg: string, tone: 'success' | 'error') => void;
@@ -101,8 +101,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
   selectedStudentId,
   onSelectStudent,
   isTeacher,
-  spreadsheetId,
-  driveFolderId,
+  connectionCtx,
   onRefreshData,
   onRequireAuth,
   onNotify,
@@ -235,7 +234,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
       onNotify('กรุณาเลือกชื่อนักเรียนก่อนส่งใบงาน', 'error');
       return;
     }
-    if (!spreadsheetId) {
+    if (!connectionCtx) {
       onRequireAuth();
       return;
     }
@@ -259,9 +258,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
 
     setSubmitting(true);
     try {
-      const msg = await submitStudentWorksheet({
-        spreadsheetId,
-        driveFolderId,
+      const msg = await submitWorksheetAction(connectionCtx, {
         studentId: selectedStudentId,
         studentsList: state.students,
         assignment: activeAssignment,
@@ -283,7 +280,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
 
   async function handleSaveGrade(studentId: string, assignment: Assignment) {
     if (!isTeacher) return;
-    if (!spreadsheetId) {
+    if (!connectionCtx) {
       onRequireAuth();
       return;
     }
@@ -306,8 +303,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
 
     setSavingGradeKey(key);
     try {
-      await teacherGradeSubmission({
-        spreadsheetId,
+      await gradeSubmissionAction(connectionCtx, {
         assignment,
         studentId,
         score: draft.score === '' ? null : Number(draft.score),
@@ -327,7 +323,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
   async function handleCreateAssignment(e: React.FormEvent) {
     e.preventDefault();
     if (!isTeacher) return;
-    if (!spreadsheetId) {
+    if (!connectionCtx) {
       onRequireAuth();
       return;
     }
@@ -342,8 +338,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
     setCreatingAssignment(true);
     try {
       const nextOrder = state.assignments.reduce((max, a) => Math.max(max, a.order), 0) + 1;
-      const created = await teacherCreateAssignment({
-        spreadsheetId,
+      const created = await createAssignmentAction(connectionCtx, {
         nextOrder,
         title: newTitle,
         subtitle: newSubtitle,

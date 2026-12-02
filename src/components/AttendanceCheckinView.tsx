@@ -19,14 +19,15 @@ import {
   computeStudentAttendanceSummary,
 } from '../shared/classroomData';
 import {
-  WorkspaceAuthRequiredError,
-  submitStudentSelfCheckIn,
-  teacherBulkSetWeekAttendance,
-  teacherClearAttendance,
-  teacherDeleteStudent,
-  teacherSaveStudent,
-  teacherSetAttendance,
-} from '../services/googleWorkspaceClassroom';
+  type ClassroomConnectionContext,
+  bulkSetAttendanceAction,
+  clearAttendanceAction,
+  deleteStudentAction,
+  saveStudentAction,
+  selfCheckInAction,
+  setAttendanceAction,
+} from '../services/classroomStorage';
+import { WorkspaceAuthRequiredError } from '../services/googleWorkspaceClassroom';
 import { useConfirm } from './WorkspaceConfirmModal';
 
 interface AttendanceCheckinViewProps {
@@ -35,8 +36,7 @@ interface AttendanceCheckinViewProps {
   selectedStudentId: string;
   onSelectStudent: (studentId: string) => void;
   isTeacher: boolean;
-  spreadsheetId: string | null;
-  attendanceSheetId?: number;
+  connectionCtx: ClassroomConnectionContext | null;
   onRefreshData: () => Promise<void>;
   onRequireAuth: () => void;
   onNotify: (msg: string, tone: 'success' | 'error') => void;
@@ -53,8 +53,7 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
   selectedStudentId,
   onSelectStudent,
   isTeacher,
-  spreadsheetId,
-  attendanceSheetId,
+  connectionCtx,
   onRefreshData,
   onRequireAuth,
   onNotify,
@@ -112,7 +111,7 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
   async function handleSelfCheckIn(student: Student) {
     onSelectStudent(student.id);
-    if (!spreadsheetId) {
+    if (!connectionCtx) {
       onRequireAuth();
       return;
     }
@@ -129,7 +128,7 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
     setCheckingStudentId(student.id);
     try {
-      const msg = await submitStudentSelfCheckIn(spreadsheetId, student.id, state.students);
+      const msg = await selfCheckInAction(connectionCtx, student.id, state.students);
       await onRefreshData();
       onNotify(msg, 'success');
     } catch (err) {
@@ -146,7 +145,7 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
     nextStatus: 'present' | 'absent'
   ) {
     if (!isTeacher) return;
-    if (!spreadsheetId) {
+    if (!connectionCtx) {
       onRequireAuth();
       return;
     }
@@ -161,7 +160,7 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
     setCheckingStudentId(student.id);
     try {
-      await teacherSetAttendance(spreadsheetId, student.id, week, nextStatus);
+      await setAttendanceAction(connectionCtx, student.id, week, nextStatus);
       await onRefreshData();
       onNotify(
         `บันทึก "${nextStatus === 'present' ? 'มาเรียน' : 'ขาด'}" ให้ ${student.name} (สัปดาห์ที่ ${week}) ลง Google Sheets แล้ว`,
@@ -177,7 +176,7 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
   async function handleTeacherClearWeek(student: Student, week: number) {
     if (!isTeacher) return;
-    if (!spreadsheetId) {
+    if (!connectionCtx) {
       onRequireAuth();
       return;
     }
@@ -191,7 +190,7 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
     setCheckingStudentId(student.id);
     try {
-      await teacherClearAttendance(spreadsheetId, attendanceSheetId, student.id, week);
+      await clearAttendanceAction(connectionCtx, student.id, week);
       await onRefreshData();
       onNotify(`ล้างสถานะสัปดาห์ที่ ${week} ของ ${student.name} แล้ว`, 'success');
     } catch (err) {
@@ -204,7 +203,7 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
   async function handleBulkMarkWeek(status: 'present' | 'absent') {
     if (!isTeacher || filteredStudents.length === 0) return;
-    if (!spreadsheetId) {
+    if (!connectionCtx) {
       onRequireAuth();
       return;
     }
@@ -220,8 +219,8 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
     setBulkBusy(true);
     try {
-      await teacherBulkSetWeekAttendance(
-        spreadsheetId,
+      await bulkSetAttendanceAction(
+        connectionCtx,
         state.attendance,
         filteredStudents,
         displayWeekObj.week,
@@ -266,7 +265,7 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
   async function handleSaveStudentForm(e: React.FormEvent) {
     e.preventDefault();
-    if (!spreadsheetId) {
+    if (!connectionCtx) {
       onRequireAuth();
       return;
     }
@@ -283,8 +282,8 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
     setSavingStudent(true);
     try {
-      await teacherSaveStudent(
-        spreadsheetId,
+      await saveStudentAction(
+        connectionCtx,
         state.students,
         {
           order: Number(formOrder) || 1,
@@ -314,13 +313,13 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
   async function handleConfirmDeleteStudent() {
     if (!deleteTarget) return;
-    if (!spreadsheetId) {
+    if (!connectionCtx) {
       onRequireAuth();
       return;
     }
     setDeletingStudent(true);
     try {
-      await teacherDeleteStudent(spreadsheetId, state.students, deleteTarget.id);
+      await deleteStudentAction(connectionCtx, state.students, deleteTarget.id);
       await onRefreshData();
       if (selectedStudentId === deleteTarget.id) {
         onSelectStudent('');
