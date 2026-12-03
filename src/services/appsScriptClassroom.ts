@@ -1,6 +1,7 @@
 import type {
   Assignment,
   AttendanceRecord,
+  SessionWeek,
   Student,
   Submission,
 } from '../shared/classroomData';
@@ -17,6 +18,7 @@ export interface AppsScriptStateResponse {
   driveFolderUrl: string;
   hasTeacherPin: boolean;
   students: Student[];
+  weeks?: SessionWeek[];
   assignments: Assignment[];
   attendance: Record<string, AttendanceRecord>;
   submissions: Record<string, Submission>;

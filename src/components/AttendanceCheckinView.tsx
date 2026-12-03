@@ -2,9 +2,11 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CalendarCog,
+  CalendarDays,
   CheckCircle2,
   Clock,
   Pencil,
+  RefreshCcw,
   Search,
   Trash2,
   UserCheck,
@@ -13,17 +15,26 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  type AttendanceRecord,
   type BangkokNowInfo,
   type ClassroomStatePayload,
+  type SessionWeek,
   type Student,
+  CHECKIN_END_MINUTES,
+  STUDENTS,
   computeStudentAttendanceSummary,
+  formatThaiShortLabel,
+  getThaiWeekdayFromIso,
+  parseTimeHHMMToMinutes,
 } from '../shared/classroomData';
 import {
   type ClassroomConnectionContext,
   bulkSetAttendanceAction,
   clearAttendanceAction,
   deleteStudentAction,
+  replaceAllStudentsAction,
   saveStudentAction,
+  saveWeeksAction,
   selfCheckInAction,
   setAttendanceAction,
 } from '../services/classroomStorage';
@@ -39,6 +50,9 @@ interface AttendanceCheckinViewProps {
   connectionCtx: ClassroomConnectionContext | null;
   onRefreshData: () => Promise<void>;
   onRequireAuth: () => void;
+  onLocalStudentsChange?: (students: Student[]) => void;
+  onLocalAttendanceChange?: (attendance: Record<string, AttendanceRecord>) => void;
+  onLocalWeeksChange?: (weeks: SessionWeek[]) => void;
   onNotify: (msg: string, tone: 'success' | 'error') => void;
 }
 
@@ -56,6 +70,9 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
   connectionCtx,
   onRefreshData,
   onRequireAuth,
+  onLocalStudentsChange,
+  onLocalAttendanceChange,
+  onLocalWeeksChange,
   onNotify,
 }) => {
   const confirm = useConfirm();
@@ -73,7 +90,7 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
   const [formId, setFormId] = useState('');
   const [formName, setFormName] = useState('');
   const [formGrade, setFormGrade] = useState('ม.5');
-  const [formRoom, setFormRoom] = useState('8');
+  const [formRoom, setFormRoom] = useState('4');
   const [formNumber, setFormNumber] = useState('1');
   const [savingStudent, setSavingStudent] = useState(false);
 
@@ -84,6 +101,19 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
   // Per-student 20-week attendance editor modal
   const [attendanceModalStudent, setAttendanceModalStudent] = useState<Student | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [resettingRoster, setResettingRoster] = useState(false);
+
+  // Custom Check-in Date modal state (for non-Thursday classes)
+  const [dateModalOpen, setDateModalOpen] = useState(false);
+  const [dateWeekNumber, setDateWeekNumber] = useState<number>(
+    nowBangkok.currentWeek?.week ?? 4
+  );
+  const [dateValue, setDateValue] = useState('');
+  const [startTimeValue, setStartTimeValue] = useState('14:55');
+  const [endTimeValue, setEndTimeValue] = useState('15:50');
+  const [topicValue, setTopicValue] = useState('');
+  const [freeCreditValue, setFreeCreditValue] = useState(false);
+  const [savingDateConfig, setSavingDateConfig] = useState(false);
 
   const roomFilters = useMemo(() => {
     const rooms = Array.from(new Set(state.students.map((s) => s.room))).sort((a, b) =>
@@ -107,7 +137,117 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
   const activeWeek = nowBangkok.currentWeek;
   const displayWeekNumber = isTeacher ? teacherSelectedWeek : activeWeek?.week ?? 4;
   const displayWeekObj =
-    state.weeks.find((w) => w.week === displayWeekNumber) ?? state.weeks[3];
+    state.weeks.find((w) => w.week === displayWeekNumber) ?? state.weeks[3] ?? state.weeks[0];
+
+  function openCustomDateModal(targetWeekNumber?: number) {
+    const wkNum = targetWeekNumber ?? (isTeacher ? teacherSelectedWeek : activeWeek?.week ?? 4);
+    const wk = state.weeks.find((w) => w.week === wkNum) ?? state.weeks[0];
+    if (!wk) return;
+    setDateWeekNumber(wk.week);
+    setDateValue(wk.date);
+    setStartTimeValue(wk.startTime || '14:55');
+    setEndTimeValue(wk.endTime || '15:50');
+    setTopicValue(wk.topic);
+    setFreeCreditValue(wk.isFreeCredit);
+    setDateModalOpen(true);
+  }
+
+  function handleSelectWeekInDateModal(wkNum: number) {
+    setDateWeekNumber(wkNum);
+    const wk = state.weeks.find((w) => w.week === wkNum);
+    if (wk) {
+      setDateValue(wk.date);
+      setStartTimeValue(wk.startTime || '14:55');
+      setEndTimeValue(wk.endTime || '15:50');
+      setTopicValue(wk.topic);
+      setFreeCreditValue(wk.isFreeCredit);
+    }
+  }
+
+  async function handleSaveCustomDateConfig(e: React.FormEvent) {
+    e.preventDefault();
+    if (!dateValue) return;
+
+    const updatedWeek: SessionWeek = {
+      week: dateWeekNumber,
+      date: dateValue,
+      thaiLabel: formatThaiShortLabel(dateValue),
+      isFreeCredit: freeCreditValue,
+      topic: topicValue.trim() || `สัปดาห์ที่ ${dateWeekNumber}`,
+      startTime: startTimeValue || '14:55',
+      endTime: endTimeValue || '15:50',
+    };
+
+    const nextWeeks = state.weeks.map((w) =>
+      w.week === updatedWeek.week ? updatedWeek : w
+    );
+
+    if (!connectionCtx) {
+      onLocalWeeksChange?.(nextWeeks);
+      setTeacherSelectedWeek(updatedWeek.week);
+      setDateModalOpen(false);
+      onNotify(
+        `ตั้งวันที่เช็คชื่อสัปดาห์ที่ ${updatedWeek.week} เป็น${getThaiWeekdayFromIso(updatedWeek.date)}ที่ ${updatedWeek.thaiLabel} (${updatedWeek.startTime}–${updatedWeek.endTime} น.) ในหน้าเว็บแล้ว (เชื่อมต่อ Google Sheets เพื่อบันทึกถาวร)`,
+        'success'
+      );
+      return;
+    }
+
+    const ok = await confirm({
+      title: 'ยืนยันตั้งวันที่เช็คชื่อลง Google Sheets',
+      description: `ต้องการบันทึกสัปดาห์ที่ ${updatedWeek.week} เป็น${getThaiWeekdayFromIso(
+        updatedWeek.date
+      )}ที่ ${updatedWeek.thaiLabel} เวลา ${updatedWeek.startTime}–${updatedWeek.endTime} น. ลง Google Sheets ใช่หรือไม่?`,
+      confirmLabel: 'บันทึกกำหนดการเช็คชื่อ',
+    });
+    if (!ok) return;
+
+    setSavingDateConfig(true);
+    try {
+      await saveWeeksAction(connectionCtx, nextWeeks);
+      await onRefreshData();
+      setTeacherSelectedWeek(updatedWeek.week);
+      setDateModalOpen(false);
+      onNotify(
+        `ตั้งวันที่เช็คชื่อสัปดาห์ที่ ${updatedWeek.week} เป็น ${getThaiWeekdayFromIso(updatedWeek.date)} ${updatedWeek.thaiLabel} (${updatedWeek.startTime}–${updatedWeek.endTime} น.) เรียบร้อยแล้ว`,
+        'success'
+      );
+    } catch (err) {
+      if (err instanceof WorkspaceAuthRequiredError) onRequireAuth();
+      onNotify(extractWorkspaceErrMessage(err, 'ไม่สามารถบันทึกวันที่เช็คชื่อได้'), 'error');
+    } finally {
+      setSavingDateConfig(false);
+    }
+  }
+
+  async function handleResetToNew20Students() {
+    const ok = await confirm({
+      title: 'รีเซ็ตและใช้รายชื่อนักเรียนใหม่ทั้งหมด 20 คน',
+      description:
+        'ระบบจะลบรายชื่อนักเรียนชุดเก่าทั้งหมดออก และบันทึกข้อมูลนักเรียนชุดใหม่ 20 คน (ลำดับ 1–20: รหัส 29717 ถึง 32269) เข้าสู่ระบบแทนที่ทั้งหมด ต้องการดำเนินการต่อหรือไม่?',
+      confirmLabel: 'ยืนยันใช้รายชื่อใหม่ 20 คน',
+      tone: 'danger',
+    });
+    if (!ok) return;
+
+    if (!connectionCtx) {
+      onLocalStudentsChange?.(STUDENTS);
+      onNotify('อัปเดตรายชื่อนักเรียนชุดใหม่ 20 คนในหน้าเว็บแล้ว', 'success');
+      return;
+    }
+
+    setResettingRoster(true);
+    try {
+      await replaceAllStudentsAction(connectionCtx, STUDENTS);
+      await onRefreshData();
+      onNotify('ลบรายชื่อเก่าและบันทึกรายชื่อนักเรียนชุดใหม่ 20 คนลง Google Sheets แล้ว', 'success');
+    } catch (err) {
+      if (err instanceof WorkspaceAuthRequiredError) onRequireAuth();
+      onNotify(extractWorkspaceErrMessage(err, 'ไม่สามารถรีเซ็ตรายชื่อใน Google Sheets ได้'), 'error');
+    } finally {
+      setResettingRoster(false);
+    }
+  }
 
   async function handleSelfCheckIn(student: Student) {
     onSelectStudent(student.id);
@@ -128,7 +268,7 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
     setCheckingStudentId(student.id);
     try {
-      const msg = await selfCheckInAction(connectionCtx, student.id, state.students);
+      const msg = await selfCheckInAction(connectionCtx, student.id, state.students, state.weeks);
       await onRefreshData();
       onNotify(msg, 'success');
     } catch (err) {
@@ -145,10 +285,26 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
     nextStatus: 'present' | 'absent'
   ) {
     if (!isTeacher) return;
+
     if (!connectionCtx) {
-      onRequireAuth();
+      const nextAttendance = {
+        ...state.attendance,
+        [`${student.id}_${week}`]: {
+          studentId: student.id,
+          week,
+          status: nextStatus,
+          checkedAt: new Date().toISOString(),
+          source: 'teacher' as const,
+        },
+      };
+      onLocalAttendanceChange?.(nextAttendance);
+      onNotify(
+        `บันทึก "${nextStatus === 'present' ? 'มาเรียน' : 'ขาด'}" ให้ ${student.name} (สัปดาห์ที่ ${week}) ในหน้าเว็บแล้ว`,
+        'success'
+      );
       return;
     }
+
     const ok = await confirm({
       title: 'ยืนยันแก้ไขสถานะการเข้าเรียนใน Google Sheets',
       description: `ต้องการบันทึกสถานะ "${
@@ -176,10 +332,15 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
   async function handleTeacherClearWeek(student: Student, week: number) {
     if (!isTeacher) return;
+
     if (!connectionCtx) {
-      onRequireAuth();
+      const nextAttendance = { ...state.attendance };
+      delete nextAttendance[`${student.id}_${week}`];
+      onLocalAttendanceChange?.(nextAttendance);
+      onNotify(`ล้างสถานะสัปดาห์ที่ ${week} ของ ${student.name} ในหน้าเว็บแล้ว`, 'success');
       return;
     }
+
     const ok = await confirm({
       title: 'ยืนยันลบแถวบันทึกสัปดาห์ใน Google Sheets',
       description: `ต้องการรีเซ็ตสถานะการเช็คชื่อสัปดาห์ที่ ${week} ของ ${student.name} ออกจาก Google Sheets ใช่หรือไม่?`,
@@ -203,10 +364,27 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
   async function handleBulkMarkWeek(status: 'present' | 'absent') {
     if (!isTeacher || filteredStudents.length === 0) return;
+
     if (!connectionCtx) {
-      onRequireAuth();
+      const nextAttendance = { ...state.attendance };
+      const nowIso = new Date().toISOString();
+      for (const s of filteredStudents) {
+        nextAttendance[`${s.id}_${displayWeekObj.week}`] = {
+          studentId: s.id,
+          week: displayWeekObj.week,
+          status,
+          checkedAt: nowIso,
+          source: 'teacher',
+        };
+      }
+      onLocalAttendanceChange?.(nextAttendance);
+      onNotify(
+        `บันทึก "${status === 'present' ? 'มาเรียน' : 'ขาด'}" ให้ ${filteredStudents.length} คน ในสัปดาห์ที่ ${displayWeekObj.week} ในหน้าเว็บแล้ว`,
+        'success'
+      );
       return;
     }
+
     const ok = await confirm({
       title: 'ยืนยันบันทึกการเข้าเรียนแบบกลุ่มลง Google Sheets',
       description: `ต้องการอัปเดตสถานะสัปดาห์ที่ ${displayWeekObj.week} (${displayWeekObj.thaiLabel}) เป็น "${
@@ -247,7 +425,7 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
     setFormId('');
     setFormName('');
     setFormGrade('ม.5');
-    setFormRoom(roomFilter !== 'all' ? roomFilter : '8');
+    setFormRoom(roomFilter !== 'all' ? roomFilter : state.students[0]?.room ?? '4');
     setFormNumber('1');
     setStudentFormOpen(true);
   }
@@ -265,17 +443,51 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
   async function handleSaveStudentForm(e: React.FormEvent) {
     e.preventDefault();
-    if (!connectionCtx) {
-      onRequireAuth();
+    const cleanId = formId.trim();
+    const cleanName = formName.trim();
+    if (!/^[a-zA-Z0-9_-]{1,20}$/.test(cleanId)) {
+      onNotify('รหัสนักเรียนต้องเป็นตัวเลขหรือตัวอักษรภาษาอังกฤษ 1–20 ตัว', 'error');
       return;
     }
+    if (!cleanName) {
+      onNotify('กรุณากรอกชื่อ-สกุลนักเรียน', 'error');
+      return;
+    }
+
+    const newStudent: Student = {
+      order: Math.max(1, Number(formOrder) || 1),
+      id: cleanId,
+      name: cleanName,
+      grade: formGrade.trim() || 'ม.5',
+      room: formRoom.trim() || '1',
+      number: Math.max(1, Number(formNumber) || 1),
+    };
+
+    if (!connectionCtx) {
+      const targetMatchId = editingPreviousId ?? newStudent.id;
+      const nextList = state.students.filter(
+        (s) => s.id !== targetMatchId && s.id !== newStudent.id
+      );
+      nextList.push(newStudent);
+      nextList.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+      onLocalStudentsChange?.(nextList);
+      setStudentFormOpen(false);
+      onNotify(
+        editingPreviousId
+          ? `แก้ไขข้อมูล ${cleanName} ในหน้าเว็บแล้ว (เชื่อมต่อ Google Sheets เพื่อบันทึกถาวร)`
+          : `เพิ่มนักเรียน ${cleanName} ในหน้าเว็บแล้ว (เชื่อมต่อ Google Sheets เพื่อบันทึกถาวร)`,
+        'success'
+      );
+      return;
+    }
+
     const ok = await confirm({
       title: editingPreviousId
         ? 'ยืนยันแก้ไขข้อมูลนักเรียนใน Google Sheets'
         : 'ยืนยันเพิ่มนักเรียนใหม่ลง Google Sheets',
       description: editingPreviousId
-        ? `ต้องการอัปเดตข้อมูลของ "${formName.trim()}" (รหัส ${formId.trim()}) ในแท็บ Students ใช่หรือไม่?`
-        : `ต้องการเพิ่มรายชื่อ "${formName.trim()}" (รหัส ${formId.trim()}) ลงในแท็บ Students ของ Google Sheets ใช่หรือไม่?`,
+        ? `ต้องการอัปเดตข้อมูลของ "${cleanName}" (รหัส ${cleanId}) ในแท็บ Students ใช่หรือไม่?`
+        : `ต้องการเพิ่มรายชื่อ "${cleanName}" (รหัส ${cleanId}) ลงในแท็บ Students ของ Google Sheets ใช่หรือไม่?`,
       confirmLabel: 'บันทึกลง Google Sheets',
     });
     if (!ok) return;
@@ -285,22 +497,15 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
       await saveStudentAction(
         connectionCtx,
         state.students,
-        {
-          order: Number(formOrder) || 1,
-          id: formId.trim(),
-          name: formName.trim(),
-          grade: formGrade.trim() || 'ม.5',
-          room: formRoom.trim() || '1',
-          number: Number(formNumber) || 1,
-        },
+        newStudent,
         editingPreviousId
       );
       await onRefreshData();
       setStudentFormOpen(false);
       onNotify(
         editingPreviousId
-          ? `แก้ไขข้อมูล ${formName.trim()} ลง Google Sheets เรียบร้อยแล้ว`
-          : `เพิ่มนักเรียน ${formName.trim()} ลง Google Sheets เรียบร้อยแล้ว`,
+          ? `แก้ไขข้อมูล ${cleanName} ลง Google Sheets เรียบร้อยแล้ว`
+          : `เพิ่มนักเรียน ${cleanName} ลง Google Sheets เรียบร้อยแล้ว`,
         'success'
       );
     } catch (err) {
@@ -313,10 +518,20 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
 
   async function handleConfirmDeleteStudent() {
     if (!deleteTarget) return;
+
     if (!connectionCtx) {
-      onRequireAuth();
+      const nextList = state.students
+        .filter((s) => s.id !== deleteTarget.id)
+        .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+      onLocalStudentsChange?.(nextList);
+      if (selectedStudentId === deleteTarget.id) {
+        onSelectStudent('');
+      }
+      onNotify(`ลบรายชื่อ ${deleteTarget.name} ในหน้าเว็บแล้ว`, 'success');
+      setDeleteTarget(null);
       return;
     }
+
     setDeletingStudent(true);
     try {
       await deleteStudentAction(connectionCtx, state.students, deleteTarget.id);
@@ -345,100 +560,124 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
     return { present, absentOrNotChecked };
   }, [state.students, state.attendance, displayWeekNumber]);
 
+  const activeStartLabel = activeWeek?.startTime || '14:55';
+  const activeEndLabel = activeWeek?.endTime || '15:50';
+
   return (
     <section className="space-y-6">
       <div className="overflow-hidden rounded-xl border border-blue-200 bg-white shadow-xs">
         <div className="h-1 bg-gradient-to-r from-blue-600 via-cyan-500 to-emerald-500" />
         <div className="p-5">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-          <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500">
-              <span>{nowBangkok.weekdayThai}</span>
-              <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums">{nowBangkok.isoDate}</span>
-              <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums">เวลาไทย {nowBangkok.timeHHMMSS} น.</span>
-              <span aria-hidden="true">·</span>
-              <span>เกณฑ์ผ่าน 80% (16/20 สัปดาห์)</span>
-            </div>
-            <h2 className="text-xl font-bold text-slate-900">
-              เช็คชื่อนักเรียนด้วยตนเอง (ทุกวันพฤหัสบดี 14:55 – 15:50 น.)
-            </h2>
-            <p className="text-sm text-slate-600">{nowBangkok.windowMessage}</p>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-3">
-            {nowBangkok.isWithinCheckinWindow ? (
-              <div className="flex items-center gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm font-semibold text-emerald-800">
-                <CheckCircle2 className="h-5 w-5 text-emerald-600" />
-                <span>เปิดรับเช็คชื่อ (14:55–15:50 น.)</span>
+          <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500">
+                <span>{nowBangkok.weekdayThai}</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">{nowBangkok.isoDate}</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">เวลาไทย {nowBangkok.timeHHMMSS} น.</span>
+                <span aria-hidden="true">·</span>
+                <span>เกณฑ์ผ่าน 80% (16/20 สัปดาห์)</span>
               </div>
-            ) : (
-              <div className="flex items-center gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm font-semibold text-amber-800">
-                <Clock className="h-5 w-5 text-amber-600" />
-                <span>
-                  {nowBangkok.isThursday
-                    ? nowBangkok.windowStatus === 'before_window'
-                      ? 'ยังไม่ถึงเวลา 14:55 น.'
-                      : 'ปิดรับเช็คชื่อ (นอกเวลา)'
-                    : 'เฉพาะวันพฤหัสบดีเท่านั้น'}
-                </span>
+              <h2 className="text-xl font-bold text-slate-900">
+                เช็คชื่อนักเรียนด้วยตนเอง (ทุกวันพฤหัสบดี {activeStartLabel} – {activeEndLabel} น. หรือตามวันที่ครูกำหนด)
+              </h2>
+              <p className="text-sm text-slate-600">{nowBangkok.windowMessage}</p>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-3">
+              {nowBangkok.isWithinCheckinWindow ? (
+                <div className="flex items-center gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm font-semibold text-emerald-800">
+                  <CheckCircle2 className="h-5 w-5 text-emerald-600" />
+                  <span>
+                    เปิดรับเช็คชื่อ ({activeStartLabel}–{activeEndLabel} น.)
+                  </span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm font-semibold text-amber-800">
+                  <Clock className="h-5 w-5 text-amber-600" />
+                  <span>
+                    {nowBangkok.currentWeek
+                      ? nowBangkok.windowStatus === 'before_window'
+                        ? `ยังไม่ถึงเวลา ${activeStartLabel} น.`
+                        : nowBangkok.currentWeek.isFreeCredit
+                          ? 'สัปดาห์ฟรีมาเรียน'
+                          : 'ปิดรับเช็คชื่อ (นอกเวลา)'
+                      : 'วันนี้ยังไม่เปิดเช็คชื่อ'}
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {isTeacher && (
+            <div className="mt-4 flex flex-col gap-3 border-t border-slate-100 pt-4 lg:flex-row lg:items-center lg:justify-between">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={openAddStudentModal}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800"
+                >
+                  <UserPlus className="h-4 w-4" />
+                  <span>เพิ่มนักเรียน</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openCustomDateModal(teacherSelectedWeek)}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-800 transition-colors hover:bg-indigo-100"
+                >
+                  <CalendarDays className="h-4 w-4" />
+                  <span>ตั้งวันที่เช็คชื่อ (วันไม่ตรงพฤหัส)</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={resettingRoster}
+                  onClick={handleResetToNew20Students}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 transition-colors hover:bg-amber-100 disabled:opacity-60"
+                >
+                  <RefreshCcw className="h-3.5 w-3.5" />
+                  <span>{resettingRoster ? 'กำลังอัปเดต...' : 'ใช้รายชื่อใหม่ 20 คน'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkBusy || filteredStudents.length === 0}
+                  onClick={() => handleBulkMarkWeek('present')}
+                  className="whitespace-nowrap rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 transition-colors hover:bg-emerald-100 disabled:opacity-60"
+                >
+                  เช็คมาทุกคนในมุมมองนี้
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkBusy || filteredStudents.length === 0}
+                  onClick={() => handleBulkMarkWeek('absent')}
+                  className="whitespace-nowrap rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-800 transition-colors hover:bg-red-100 disabled:opacity-60"
+                >
+                  เช็คขาดทุกคนในมุมมองนี้
+                </button>
               </div>
-            )}
-          </div>
-        </div>
 
-        {isTeacher && (
-          <div className="mt-4 flex flex-col gap-3 border-t border-slate-100 pt-4 lg:flex-row lg:items-center lg:justify-between">
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={openAddStudentModal}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800"
-              >
-                <UserPlus className="h-4 w-4" />
-                <span>เพิ่มนักเรียน</span>
-              </button>
-              <button
-                type="button"
-                disabled={bulkBusy || filteredStudents.length === 0}
-                onClick={() => handleBulkMarkWeek('present')}
-                className="whitespace-nowrap rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 transition-colors hover:bg-emerald-100 disabled:opacity-60"
-              >
-                เช็คมาทุกคนในมุมมองนี้
-              </button>
-              <button
-                type="button"
-                disabled={bulkBusy || filteredStudents.length === 0}
-                onClick={() => handleBulkMarkWeek('absent')}
-                className="whitespace-nowrap rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-800 transition-colors hover:bg-red-100 disabled:opacity-60"
-              >
-                เช็คขาดทุกคนในมุมมองนี้
-              </button>
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="teacher-week-select"
+                  className="whitespace-nowrap text-xs font-medium text-slate-500"
+                >
+                  สัปดาห์ที่แก้ไข:
+                </label>
+                <select
+                  id="teacher-week-select"
+                  value={teacherSelectedWeek}
+                  onChange={(e) => setTeacherSelectedWeek(Number(e.target.value))}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-900 outline-none focus:border-blue-600"
+                >
+                  {state.weeks.map((w) => (
+                    <option key={w.week} value={w.week}>
+                      สัปดาห์ {w.week} ({getThaiWeekdayFromIso(w.date)} {w.thaiLabel}) {w.isFreeCredit ? '· ฟรีมาทุกคน' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
-
-            <div className="flex items-center gap-2">
-              <label
-                htmlFor="teacher-week-select"
-                className="whitespace-nowrap text-xs font-medium text-slate-500"
-              >
-                สัปดาห์ที่แก้ไข:
-              </label>
-              <select
-                id="teacher-week-select"
-                value={teacherSelectedWeek}
-                onChange={(e) => setTeacherSelectedWeek(Number(e.target.value))}
-                className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-900 outline-none focus:border-blue-600"
-              >
-                {state.weeks.map((w) => (
-                  <option key={w.week} value={w.week}>
-                    สัปดาห์ {w.week} ({w.thaiLabel}) {w.isFreeCredit ? '· ฟรีมาทุกคน' : ''}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-        )}
+          )}
         </div>
       </div>
 
@@ -498,15 +737,20 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
                 const summary = computeStudentAttendanceSummary(
                   student.id,
                   state.attendance,
-                  nowBangkok
+                  nowBangkok,
+                  state.weeks
                 );
                 const rec = state.attendance[`${student.id}_${displayWeekObj.week}`];
                 const isPresentThisWeek = rec?.status === 'present';
+                const weekEndMinutes = parseTimeHHMMToMinutes(
+                  displayWeekObj.endTime,
+                  CHECKIN_END_MINUTES
+                );
                 const isPastOrClosed =
                   !displayWeekObj.isFreeCredit &&
                   (displayWeekObj.date < nowBangkok.isoDate ||
                     (displayWeekObj.date === nowBangkok.isoDate &&
-                      nowBangkok.windowStatus === 'after_window'));
+                      nowBangkok.totalMinutes > weekEndMinutes));
                 const isAbsent = rec?.status === 'absent' || (!isPresentThisWeek && isPastOrClosed);
                 const isSelected = selectedStudentId === student.id;
                 const isBusy = checkingStudentId === student.id;
@@ -728,7 +972,7 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
                     required
                     value={formId}
                     onChange={(e) => setFormId(e.target.value)}
-                    placeholder="เช่น 29520"
+                    placeholder="เช่น 29717"
                     className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm tabular-nums outline-none focus:border-blue-600"
                   />
                 </div>
@@ -765,7 +1009,7 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
                     required
                     value={formRoom}
                     onChange={(e) => setFormRoom(e.target.value)}
-                    placeholder="8"
+                    placeholder="4"
                     className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-blue-600"
                   />
                 </div>
@@ -796,6 +1040,134 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
                   className="rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
                 >
                   {savingStudent ? 'กำลังบันทึก...' : 'บันทึกข้อมูลนักเรียน'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Custom Check-in Date Modal */}
+      {dateModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md rounded-xl border border-indigo-200 bg-white p-6 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900">
+                ตั้งวันที่เช็คชื่อ (กรณีเรียนไม่ตรงวันพฤหัส)
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDateModalOpen(false)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveCustomDateConfig} className="mt-4 space-y-3.5">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">เลือกสัปดาห์ที่ต้องการกำหนดวัน *</label>
+                <select
+                  value={dateWeekNumber}
+                  onChange={(e) => handleSelectWeekInDateModal(Number(e.target.value))}
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm outline-none focus:border-blue-600"
+                >
+                  {state.weeks.map((w) => (
+                    <option key={w.week} value={w.week}>
+                      สัปดาห์ {w.week} (เดิม: {getThaiWeekdayFromIso(w.date)} {w.thaiLabel})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    วันที่เปิดให้เช็คชื่อ *
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setDateValue(nowBangkok.isoDate)}
+                    className="text-[11px] font-semibold text-blue-700 hover:underline"
+                  >
+                    ตั้งเป็นวันนี้ ({nowBangkok.isoDate})
+                  </button>
+                </div>
+                <input
+                  type="date"
+                  required
+                  value={dateValue}
+                  onChange={(e) => setDateValue(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-blue-600"
+                />
+                {dateValue && (
+                  <p className="mt-1 text-[11px] font-medium text-indigo-700">
+                    ตรงกับ{getThaiWeekdayFromIso(dateValue)}ที่ {formatThaiShortLabel(dateValue)}
+                  </p>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">เวลาเริ่มเช็คชื่อ *</label>
+                  <input
+                    type="time"
+                    required
+                    value={startTimeValue}
+                    onChange={(e) => setStartTimeValue(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-blue-600"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">เวลาปิดเช็คชื่อ *</label>
+                  <input
+                    type="time"
+                    required
+                    value={endTimeValue}
+                    onChange={(e) => setEndTimeValue(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-blue-600"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">หัวข้อการเรียน</label>
+                <input
+                  type="text"
+                  value={topicValue}
+                  onChange={(e) => setTopicValue(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-blue-600"
+                />
+              </div>
+
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={freeCreditValue}
+                  onChange={(e) => setFreeCreditValue(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-blue-700"
+                />
+                <span>บันทึกมาเรียนฟรีทุกคนในสัปดาห์นี้</span>
+              </label>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setDateModalOpen(false)}
+                  className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  ยกเลิก
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingDateConfig}
+                  className="rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-800 disabled:opacity-60"
+                >
+                  {savingDateConfig ? 'กำลังบันทึก...' : 'บันทึกวันเช็คชื่อ'}
                 </button>
               </div>
             </form>
@@ -880,7 +1252,7 @@ export const AttendanceCheckinView: React.FC<AttendanceCheckinViewProps> = ({
                   >
                     <div className="min-w-0">
                       <div className="font-mono text-xs font-bold text-slate-900 tabular-nums">
-                        สัปดาห์ {week.week} · {week.thaiLabel}
+                        สัปดาห์ {week.week} · {week.thaiLabel} ({getThaiWeekdayFromIso(week.date)})
                       </div>
                       <div className="truncate text-[11px] text-slate-500">
                         {week.isFreeCredit ? 'ฟรีมาทุกคน' : week.topic}

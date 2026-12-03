@@ -1,6 +1,9 @@
 import {
+  SESSION_WEEKS,
+  formatThaiShortLabel,
   type Assignment,
   type AttendanceRecord,
+  type SessionWeek,
   type Student,
   type Submission,
   getBangkokNowInfo,
@@ -20,7 +23,9 @@ import {
   teacherCreateAssignment as oauthCreateAssignment,
   teacherDeleteStudent as oauthDeleteStudent,
   teacherGradeSubmission as oauthGradeSubmission,
+  teacherReplaceAllStudents as oauthReplaceAllStudents,
   teacherSaveStudent as oauthSaveStudent,
+  teacherSaveWeeks as oauthSaveWeeks,
   teacherSetAttendance as oauthSetAttendance,
 } from './googleWorkspaceClassroom';
 
@@ -40,6 +45,7 @@ export async function loadAppsScriptWorkspace(gasUrl: string): Promise<{
   workspace: WorkspaceMetadata;
   hasTeacherPin: boolean;
   students: Student[];
+  weeks: SessionWeek[];
   assignments: Assignment[];
   attendance: Record<string, AttendanceRecord>;
   submissions: Record<string, Submission>;
@@ -49,6 +55,25 @@ export async function loadAppsScriptWorkspace(gasUrl: string): Promise<{
   for (const [k, v] of Object.entries(data.attendance)) {
     mergedAttendance[k] = v;
   }
+
+  const weeksMap = new Map<number, SessionWeek>();
+  for (const w of SESSION_WEEKS) {
+    weeksMap.set(w.week, w);
+  }
+  for (const rawWeek of data.weeks ?? []) {
+    if (rawWeek && rawWeek.week && rawWeek.date) {
+      weeksMap.set(rawWeek.week, {
+        week: Number(rawWeek.week),
+        date: String(rawWeek.date).trim(),
+        thaiLabel: formatThaiShortLabel(String(rawWeek.date).trim()),
+        isFreeCredit: Boolean(rawWeek.isFreeCredit),
+        topic: String(rawWeek.topic || `สัปดาห์ที่ ${rawWeek.week}`),
+        startTime: String(rawWeek.startTime || '14:55').trim() || '14:55',
+        endTime: String(rawWeek.endTime || '15:50').trim() || '15:50',
+      });
+    }
+  }
+  const weeks = Array.from(weeksMap.values()).sort((a, b) => a.week - b.week);
 
   return {
     workspace: {
@@ -62,6 +87,7 @@ export async function loadAppsScriptWorkspace(gasUrl: string): Promise<{
     },
     hasTeacherPin: data.hasTeacherPin,
     students: data.students,
+    weeks,
     assignments: data.assignments,
     attendance: mergedAttendance,
     submissions: data.submissions,
@@ -139,31 +165,65 @@ export async function deleteStudentAction(
   });
 }
 
+export async function replaceAllStudentsAction(
+  ctx: ClassroomConnectionContext,
+  nextStudents: Student[]
+): Promise<void> {
+  const sorted = [...nextStudents].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  if (ctx.mode === 'oauth') {
+    await oauthReplaceAllStudents(ctx.workspace.spreadsheetId, sorted);
+    return;
+  }
+  await postToAppsScript(ctx.appsScriptUrl, {
+    action: 'saveStudent',
+    teacherPin: ctx.teacherPin,
+    students: sorted,
+  });
+}
+
+export async function saveWeeksAction(
+  ctx: ClassroomConnectionContext,
+  weeksList: SessionWeek[]
+): Promise<void> {
+  const sorted = [...weeksList].sort((a, b) => a.week - b.week);
+  if (ctx.mode === 'oauth') {
+    await oauthSaveWeeks(ctx.workspace.spreadsheetId, sorted);
+    return;
+  }
+  await postToAppsScript(ctx.appsScriptUrl, {
+    action: 'saveWeeks',
+    teacherPin: ctx.teacherPin,
+    weeks: sorted,
+  });
+}
+
 export async function selfCheckInAction(
   ctx: ClassroomConnectionContext,
   studentId: string,
-  studentsList: Student[]
+  studentsList: Student[],
+  weeksList: SessionWeek[] = SESSION_WEEKS
 ): Promise<string> {
   if (ctx.mode === 'oauth') {
-    return oauthSelfCheckIn(ctx.workspace.spreadsheetId, studentId, studentsList);
+    return oauthSelfCheckIn(ctx.workspace.spreadsheetId, studentId, studentsList, weeksList);
   }
 
   const student = studentsList.find((s) => s.id === studentId);
   if (!student) throw new Error('ไม่พบข้อมูลนักเรียนที่เลือก');
-  const nowInfo = getBangkokNowInfo(new Date());
-  if (!nowInfo.isThursday) {
-    throw new Error(
-      `ไม่สามารถเช็คชื่อได้: วันนี้${nowInfo.weekdayThai} เปิดเช็คชื่อเฉพาะวันพฤหัสบดี เวลา 14:55 – 15:50 น.`
-    );
-  }
+  const nowInfo = getBangkokNowInfo(new Date(), weeksList);
   if (!nowInfo.currentWeek) {
-    throw new Error('วันพฤหัสบดีนี้ไม่อยู่ในช่วง 20 สัปดาห์ของตารางชุมนุม');
+    throw new Error(
+      `ไม่สามารถเช็คชื่อได้: วันนี้${nowInfo.weekdayThai} ยังไม่ได้กำหนดเป็นวันเช็คชื่อในตาราง 20 สัปดาห์`
+    );
   }
   if (nowInfo.currentWeek.isFreeCredit) {
     return `สัปดาห์ที่ ${nowInfo.currentWeek.week} (${nowInfo.currentWeek.thaiLabel}) บันทึกมาเรียนฟรีทุกคนแล้ว`;
   }
   if (!nowInfo.isWithinCheckinWindow) {
-    throw new Error(`อยู่นอกเวลาเช็คชื่อ (${nowInfo.timeHHMM} น.) — เช็คชื่อได้เฉพาะ 14:55 – 15:50 น.`);
+    const startLabel = nowInfo.currentWeek.startTime || '14:55';
+    const endLabel = nowInfo.currentWeek.endTime || '15:50';
+    throw new Error(
+      `อยู่นอกเวลาเช็คชื่อ (${nowInfo.timeHHMM} น.) — เช็คชื่อได้เฉพาะ ${startLabel} – ${endLabel} น.`
+    );
   }
 
   await postToAppsScript(ctx.appsScriptUrl, {

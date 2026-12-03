@@ -60,7 +60,8 @@ export const SummaryGradebookView: React.FC<SummaryGradebookViewProps> = ({
         const attendance = computeStudentAttendanceSummary(
           student.id,
           state.attendance,
-          nowBangkok
+          nowBangkok,
+          state.weeks
         );
         const scores = publishedAssignments.map((a) => {
           const sub = state.submissions[`${a.id}_${student.id}`];
@@ -445,7 +446,8 @@ export const SummaryGradebookView: React.FC<SummaryGradebookViewProps> = ({
               const att = computeStudentAttendanceSummary(
                 detailStudent.id,
                 state.attendance,
-                nowBangkok
+                nowBangkok,
+                state.weeks
               );
               const totalEarned = publishedAssignments.reduce((acc, a) => {
                 const sub = state.submissions[`${a.id}_${detailStudent.id}`];

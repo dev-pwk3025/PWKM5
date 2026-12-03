@@ -13,6 +13,8 @@ export interface SessionWeek {
   thaiLabel: string;
   isFreeCredit: boolean;
   topic: string;
+  startTime?: string; // HH:MM default 14:55
+  endTime?: string; // HH:MM default 15:50
 }
 
 export interface AssignmentField {
@@ -96,8 +98,8 @@ export const ATTENDANCE_PASS_PERCENT = 80;
 export const TOTAL_WEEKS = 20;
 
 export const STUDENTS: Student[] = [
-  { order: 1, id: '29520', name: 'นายอภิสิทธิ์ จันทร์เพ็ญ', grade: 'ม.5', room: '8', number: 5 },
-  { order: 2, id: '29720', name: 'นายเอกรินทร์ สุขเจริญเวก', grade: 'ม.5', room: '8', number: 15 },
+  { order: 1, id: '29717', name: 'นายภคพล ลุระจันทร์', grade: 'ม.5', room: '4', number: 22 },
+  { order: 2, id: '29520', name: 'นายอภิสิทธิ์ จันทร์เพ็ญ', grade: 'ม.5', room: '8', number: 5 },
   { order: 3, id: '29767', name: 'นางสาวฐิติพร แซ่ฟุ้ง', grade: 'ม.5', room: '8', number: 20 },
   { order: 4, id: '29564', name: 'นางสาวขวัญจิรา ประสารรส', grade: 'ม.5', room: '9', number: 9 },
   { order: 5, id: '29576', name: 'นางสาวพิมพ์อัปสร ฉายแก้ว', grade: 'ม.5', room: '9', number: 10 },
@@ -107,15 +109,15 @@ export const STUDENTS: Student[] = [
   { order: 9, id: '29765', name: 'นางสาวจิดาพา แก่นเดียว', grade: 'ม.5', room: '9', number: 27 },
   { order: 10, id: '29815', name: 'นางสาวภัทราวดี สมนิยาม', grade: 'ม.5', room: '9', number: 30 },
   { order: 11, id: '29863', name: 'นางสาวสุชญา เซี่ยงเห็น', grade: 'ม.5', room: '9', number: 32 },
-  { order: 12, id: '29673', name: 'นายณัฐภัทร วงศ์เสนา', grade: 'ม.5', room: '13', number: 8 },
-  { order: 13, id: '29879', name: 'นายศีลวัศ ชวนเปล่งสกุล', grade: 'ม.5', room: '13', number: 15 },
-  { order: 14, id: '32262', name: 'นายญาณวัฒน์ กรีฑา', grade: 'ม.5', room: '13', number: 30 },
-  { order: 15, id: '32264', name: 'นายศรัญชัย ละม้ายนิล', grade: 'ม.5', room: '13', number: 32 },
-  { order: 16, id: '32266', name: 'นายอดิเทพ ชมภูพื้น', grade: 'ม.5', room: '13', number: 34 },
-  { order: 17, id: '29497', name: 'นางสาวสิริลดา เอ็นยอด', grade: 'ม.5', room: '14', number: 6 },
-  { order: 18, id: '29804', name: 'นางสาวโจแอน ไมโค', grade: 'ม.5', room: '14', number: 20 },
-  { order: 19, id: '29882', name: 'นางสาวกัญญารัตน์ ชอบเสร็จ', grade: 'ม.5', room: '14', number: 23 },
-  { order: 20, id: '32267', name: 'นางสาวณัฐณิชา เชื้อสายดวง', grade: 'ม.5', room: '14', number: 30 },
+  { order: 12, id: '29572', name: 'นางสาวประภาวดี วงค์วัง', grade: 'ม.5', room: '10', number: 4 },
+  { order: 13, id: '29673', name: 'นายณัฐภัทร วงศ์เสนา', grade: 'ม.5', room: '13', number: 8 },
+  { order: 14, id: '29532', name: 'นางสาวปัณณิกา คำปา', grade: 'ม.5', room: '14', number: 7 },
+  { order: 15, id: '29648', name: 'นางสาวจุฬาลักษณ์ สังสมานันท์', grade: 'ม.5', room: '14', number: 11 },
+  { order: 16, id: '29804', name: 'นางสาวโจแอน ไมโค', grade: 'ม.5', room: '14', number: 20 },
+  { order: 17, id: '29897', name: 'นางสาวรุ่งนภา แปขุนทด', grade: 'ม.5', room: '14', number: 24 },
+  { order: 18, id: '32267', name: 'นางสาวณัฐณิชา เชื้อสายดวง', grade: 'ม.5', room: '14', number: 30 },
+  { order: 19, id: '32268', name: 'นางสาวธัญญรัตน์ ทองคำสุก', grade: 'ม.5', room: '14', number: 31 },
+  { order: 20, id: '32269', name: 'นางสาวรวิกานต์ เป็นตามวา', grade: 'ม.5', room: '14', number: 32 },
 ];
 
 const THAI_MONTHS_SHORT = [
@@ -132,6 +134,46 @@ const THAI_MONTHS_SHORT = [
   'พ.ย.',
   'ธ.ค.',
 ];
+
+export function formatThaiShortLabel(isoDate: string): string {
+  const [yStr, mStr, dStr] = isoDate.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  if (!y || !m || !d) return isoDate;
+  const beYearShort = String((y + 543) % 100);
+  return `${d} ${THAI_MONTHS_SHORT[m - 1] ?? ''} ${beYearShort}`;
+}
+
+export function getThaiWeekdayFromIso(isoDate: string): string {
+  const [yStr, mStr, dStr] = isoDate.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  if (!y || !m || !d) return '';
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const names = [
+    'วันอาทิตย์',
+    'วันจันทร์',
+    'วันอังคาร',
+    'วันพุธ',
+    'วันพฤหัสบดี',
+    'วันศุกร์',
+    'วันเสาร์',
+  ];
+  return names[dt.getUTCDay()] ?? '';
+}
+
+export function parseTimeHHMMToMinutes(hhmm: string | undefined, fallbackMinutes: number): number {
+  if (!hhmm || !/^\d{1,2}:\d{2}$/.test(hhmm.trim())) return fallbackMinutes;
+  const [hStr, mStr] = hhmm.trim().split(':');
+  const h = Number(hStr);
+  const m = Number(mStr);
+  if (!Number.isFinite(h) || !Number.isFinite(m) || h < 0 || h > 23 || m < 0 || m > 59) {
+    return fallbackMinutes;
+  }
+  return h * 60 + m;
+}
 
 function build20Weeks(): SessionWeek[] {
   const startUtc = Date.UTC(2026, 10, 5); // 2026-11-05 (Thursday)
@@ -166,14 +208,15 @@ function build20Weeks(): SessionWeek[] {
     const m = dt.getUTCMonth();
     const d = dt.getUTCDate();
     const isoDate = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-    const beYearShort = String((y + 543) % 100);
-    const thaiLabel = `${d} ${THAI_MONTHS_SHORT[m]} ${beYearShort}`;
+    const thaiLabel = formatThaiShortLabel(isoDate);
     weeks.push({
       week: i + 1,
       date: isoDate,
       thaiLabel,
       isFreeCredit: freeDates.has(isoDate),
       topic: topics[i] ?? `สัปดาห์ที่ ${i + 1}`,
+      startTime: '14:55',
+      endTime: '15:50',
     });
   }
   return weeks;
@@ -344,7 +387,10 @@ const WEEKDAY_THAI: Record<string, { index: number; label: string }> = {
   Sat: { index: 6, label: 'วันเสาร์' },
 };
 
-export function getBangkokNowInfo(dateInput: Date = new Date()): BangkokNowInfo {
+export function getBangkokNowInfo(
+  dateInput: Date = new Date(),
+  customWeeks: SessionWeek[] = SESSION_WEEKS
+): BangkokNowInfo {
   const formatter = new Intl.DateTimeFormat('en-US', {
     timeZone: 'Asia/Bangkok',
     year: 'numeric',
@@ -377,35 +423,43 @@ export function getBangkokNowInfo(dateInput: Date = new Date()): BangkokNowInfo 
   const timeHHMMSS = `${timeHHMM}:${String(second).padStart(2, '0')}`;
   const totalMinutes = hour * 60 + minute;
   const isThursday = weekdayInfo.index === 4;
-  const currentWeek = SESSION_WEEKS.find((w) => w.date === isoDate) ?? null;
+  const currentWeek = customWeeks.find((w) => w.date === isoDate) ?? null;
+
+  const startMin = parseTimeHHMMToMinutes(currentWeek?.startTime, CHECKIN_START_MINUTES);
+  const endMin = parseTimeHHMMToMinutes(currentWeek?.endTime, CHECKIN_END_MINUTES);
+  const startLabel = currentWeek?.startTime || '14:55';
+  const endLabel = currentWeek?.endTime || '15:50';
+
+  // Support both Thursday sessions AND any custom non-Thursday date configured by teacher
   const isWithinCheckinWindow =
-    isThursday &&
     currentWeek !== null &&
     !currentWeek.isFreeCredit &&
-    totalMinutes >= CHECKIN_START_MINUTES &&
-    totalMinutes <= CHECKIN_END_MINUTES;
+    totalMinutes >= startMin &&
+    totalMinutes <= endMin;
 
   let windowStatus: BangkokNowInfo['windowStatus'] = 'not_thursday';
-  let windowMessage = 'วันอื่นไม่สามารถเช็คชื่อได้ (เปิดเฉพาะวันพฤหัสบดี 14:55 – 15:50 น.)';
+  let windowMessage = 'วันอื่นไม่สามารถเช็คชื่อได้ (เปิดเฉพาะวันพฤหัสบดี 14:55 – 15:50 น. หรือวันที่ครูกำหนด)';
 
-  if (!isThursday) {
+  if (currentWeek) {
+    if (currentWeek.isFreeCredit) {
+      windowStatus = 'open';
+      windowMessage = `สัปดาห์ที่ ${currentWeek.week} (${currentWeek.thaiLabel}) บันทึกมาเรียนฟรีทุกคนแล้ว`;
+    } else if (totalMinutes < startMin) {
+      windowStatus = 'before_window';
+      windowMessage = `ยังไม่ถึงเวลาเช็คชื่อ เปิดเช็คชื่อเวลา ${startLabel} – ${endLabel} น. (สัปดาห์ที่ ${currentWeek.week}: ${currentWeek.thaiLabel})`;
+    } else if (totalMinutes > endMin) {
+      windowStatus = 'after_window';
+      windowMessage = `หมดเวลาเช็คชื่อแล้ว (${startLabel} – ${endLabel} น.) ผู้ที่ไม่ได้เช็คชื่อระบบนับเป็น "ขาด / ไม่เข้าชุมนุม"`;
+    } else {
+      windowStatus = 'open';
+      windowMessage = `เปิดให้เช็คชื่อขณะนี้! สัปดาห์ที่ ${currentWeek.week} (${weekdayInfo.label} ${currentWeek.thaiLabel}) เวลา ${startLabel} – ${endLabel} น.`;
+    }
+  } else if (!isThursday) {
     windowStatus = 'not_thursday';
-    windowMessage = `วันนี้${weekdayInfo.label} ไม่สามารถเช็คชื่อได้ (เปิดเฉพาะวันพฤหัสบดี เวลา 14:55 – 15:50 น.)`;
-  } else if (!currentWeek) {
-    windowStatus = 'out_of_term';
-    windowMessage = 'วันพฤหัสบดีนี้ไม่อยู่ในช่วง 20 สัปดาห์ของตารางเรียนชุมนุม (5 พ.ย. 69 – 18 มี.ค. 70)';
-  } else if (currentWeek.isFreeCredit) {
-    windowStatus = 'open';
-    windowMessage = `สัปดาห์ที่ ${currentWeek.week} (${currentWeek.thaiLabel}) บันทึกมาเรียนฟรีทุกคนแล้ว`;
-  } else if (totalMinutes < CHECKIN_START_MINUTES) {
-    windowStatus = 'before_window';
-    windowMessage = `ยังไม่ถึงเวลาเช็คชื่อ เปิดเช็คชื่อเวลา 14:55 – 15:50 น. (สัปดาห์ที่ ${currentWeek.week}: ${currentWeek.thaiLabel})`;
-  } else if (totalMinutes > CHECKIN_END_MINUTES) {
-    windowStatus = 'after_window';
-    windowMessage = `หมดเวลาเช็คชื่อแล้ว (14:55 – 15:50 น.) ผู้ที่ไม่ได้เช็คชื่อระบบนับเป็น "ขาด / ไม่เข้าชุมนุม"`;
+    windowMessage = `วันนี้${weekdayInfo.label} ไม่ได้กำหนดเป็นวันเช็คชื่อ (เปิดเฉพาะวันพฤหัสบดี เวลา 14:55 – 15:50 น. หรือวันที่ครูกำหนด)`;
   } else {
-    windowStatus = 'open';
-    windowMessage = `เปิดให้เช็คชื่อขณะนี้! สัปดาห์ที่ ${currentWeek.week} (${currentWeek.thaiLabel}) เวลา 14:55 – 15:50 น.`;
+    windowStatus = 'out_of_term';
+    windowMessage = 'วันพฤหัสบดีนี้ไม่อยู่ในตาราง 20 สัปดาห์ หรือถูกเลื่อนไปวันอื่นแล้ว';
   }
 
   return {
@@ -435,14 +489,15 @@ export function formatThaiDateBE(isoDate: string): string {
 export function computeStudentAttendanceSummary(
   studentId: string,
   attendance: Record<string, AttendanceRecord>,
-  nowBangkok: BangkokNowInfo
+  nowBangkok: BangkokNowInfo,
+  weeks: SessionWeek[] = SESSION_WEEKS
 ) {
   let presentCount = 0;
   let absentCount = 0;
   let upcomingCount = 0;
   let elapsedWeeks = 0;
 
-  for (const w of SESSION_WEEKS) {
+  for (const w of weeks) {
     const rec = attendance[`${studentId}_${w.week}`];
     if (w.isFreeCredit) {
       if (rec?.status === 'absent') {
@@ -454,8 +509,9 @@ export function computeStudentAttendanceSummary(
       continue;
     }
 
+    const weekEndMinutes = parseTimeHHMMToMinutes(w.endTime, CHECKIN_END_MINUTES);
     const isPastDate = w.date < nowBangkok.isoDate;
-    const isTodayClosed = w.date === nowBangkok.isoDate && nowBangkok.totalMinutes > CHECKIN_END_MINUTES;
+    const isTodayClosed = w.date === nowBangkok.isoDate && nowBangkok.totalMinutes > weekEndMinutes;
 
     if (rec?.status === 'present') {
       presentCount++;
@@ -468,8 +524,9 @@ export function computeStudentAttendanceSummary(
     }
   }
 
-  const percentOf20 = Math.round((presentCount / TOTAL_WEEKS) * 1000) / 10;
-  const maxPossiblePercent = Math.round(((presentCount + upcomingCount) / TOTAL_WEEKS) * 1000) / 10;
+  const totalCount = weeks.length || TOTAL_WEEKS;
+  const percentOf20 = Math.round((presentCount / totalCount) * 1000) / 10;
+  const maxPossiblePercent = Math.round(((presentCount + upcomingCount) / totalCount) * 1000) / 10;
   const meets80Now = percentOf20 >= ATTENDANCE_PASS_PERCENT;
   const canStillPass80 = maxPossiblePercent >= ATTENDANCE_PASS_PERCENT;
 
@@ -482,6 +539,6 @@ export function computeStudentAttendanceSummary(
     maxPossiblePercent,
     meets80Now,
     canStillPass80,
-    requiredWeeks: Math.ceil((TOTAL_WEEKS * ATTENDANCE_PASS_PERCENT) / 100), // 16
+    requiredWeeks: Math.ceil((totalCount * ATTENDANCE_PASS_PERCENT) / 100), // 16
   };
 }

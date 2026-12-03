@@ -14,6 +14,9 @@ export function buildAppsScriptCodeTemplate(): string {
       week: w.week,
       date: w.date,
       isFreeCredit: w.isFreeCredit,
+      topic: w.topic,
+      startTime: w.startTime || '14:55',
+      endTime: w.endTime || '15:50',
     }))
   );
 
@@ -34,6 +37,7 @@ const TAB_STUDENTS = 'Students';
 const TAB_ATTENDANCE = 'Attendance';
 const TAB_ASSIGNMENTS = 'Assignments';
 const TAB_SUBMISSIONS = 'Submissions';
+const TAB_WEEKS = 'Weeks';
 
 const DEFAULT_STUDENTS = ${studentsJson};
 const DEFAULT_ASSIGNMENTS = ${assignmentsJson};
@@ -120,14 +124,48 @@ function ensureSheetStructure() {
     ]]);
   }
 
-  return { ss, shStudents, shAtt, shAssign, shSub };
+  let shWeeks = ss.getSheetByName(TAB_WEEKS);
+  if (!shWeeks) shWeeks = ss.insertSheet(TAB_WEEKS);
+  if (shWeeks.getLastRow() === 0) {
+    const rows = [['week', 'date', 'isFreeCredit', 'topic', 'startTime', 'endTime']];
+    ALL_WEEKS.forEach(function (w) {
+      rows.push([w.week, w.date, w.isFreeCredit ? 'TRUE' : 'FALSE', w.topic || '', w.startTime || '14:55', w.endTime || '15:50']);
+    });
+    shWeeks.getRange(1, 1, rows.length, 6).setValues(rows);
+  }
+
+  return { ss, shStudents, shAtt, shAssign, shSub, shWeeks };
+}
+
+function readWeeksFromSheet(shWeeks) {
+  const weekRows = shWeeks.getLastRow() > 1 ? shWeeks.getRange(2, 1, shWeeks.getLastRow() - 1, 6).getValues() : [];
+  if (!weekRows.length) return ALL_WEEKS;
+  return weekRows
+    .map(function (r) {
+      const wk = Number(r[0]);
+      if (!wk) return null;
+      const rawDate = r[1] instanceof Date
+        ? Utilities.formatDate(r[1], 'Asia/Bangkok', 'yyyy-MM-dd')
+        : String(r[1] || '').trim();
+      return {
+        week: wk,
+        date: rawDate,
+        isFreeCredit: String(r[2] || '').toUpperCase() === 'TRUE',
+        topic: String(r[3] || ''),
+        startTime: String(r[4] || '14:55').trim() || '14:55',
+        endTime: String(r[5] || '15:50').trim() || '15:50'
+      };
+    })
+    .filter(function (w) { return w && w.date; })
+    .sort(function (a, b) { return a.week - b.week; });
 }
 
 function readAllState() {
-  const { ss, shStudents, shAtt, shAssign, shSub } = ensureSheetStructure();
+  const { ss, shStudents, shAtt, shAssign, shSub, shWeeks } = ensureSheetStructure();
   const folder = getOrCreateFolder();
   const props = PropertiesService.getScriptProperties();
   const hasTeacherPin = Boolean(props.getProperty('TEACHER_PIN'));
+  const weeks = readWeeksFromSheet(shWeeks);
 
   const studentRows = shStudents.getLastRow() > 1 ? shStudents.getRange(2, 1, shStudents.getLastRow() - 1, 6).getValues() : [];
   const students = studentRows
@@ -226,6 +264,7 @@ function readAllState() {
     driveFolderUrl: folder.getUrl(),
     hasTeacherPin: hasTeacherPin,
     students: students,
+    weeks: weeks,
     assignments: assignments,
     attendance: attendance,
     submissions: submissions
@@ -285,7 +324,7 @@ function doPost(e) {
   try {
     const body = JSON.parse(e.postData.contents || '{}');
     const action = body.action;
-    const { shStudents, shAtt, shAssign, shSub } = ensureSheetStructure();
+    const { shStudents, shAtt, shAssign, shSub, shWeeks } = ensureSheetStructure();
 
     if (action === 'setupOrVerifyTeacher') {
       const props = PropertiesService.getScriptProperties();
@@ -303,16 +342,20 @@ function doPost(e) {
     if (action === 'checkin') {
       const studentId = String(body.studentId || '').trim();
       const bkk = getBangkokNow();
-      if (bkk.dayOfWeek !== 4) {
-        throw new Error('เปิดเช็คชื่อเฉพาะวันพฤหัสบดี เวลา 14:55 – 15:50 น. เท่านั้น');
+      const activeWeeks = readWeeksFromSheet(shWeeks);
+      const weekObj = activeWeeks.filter(function (w) { return w.date === bkk.isoDate; })[0];
+      if (!weekObj) {
+        throw new Error('วันนี้ไม่ได้กำหนดเป็นวันเช็คชื่อในตาราง 20 สัปดาห์ (เปิดเฉพาะวันพฤหัสบดีหรือวันที่ครูกำหนด)');
       }
-      const weekObj = ALL_WEEKS.filter(function (w) { return w.date === bkk.isoDate; })[0];
-      if (!weekObj) throw new Error('วันพฤหัสบดีนี้ไม่อยู่ในช่วง 20 สัปดาห์ของตารางชุมนุม');
       if (weekObj.isFreeCredit) {
         return jsonResponse({ ok: true, message: 'สัปดาห์ที่ ' + weekObj.week + ' บันทึกมาเรียนฟรีทุกคนแล้ว' });
       }
-      if (bkk.totalMinutes < 14 * 60 + 55 || bkk.totalMinutes > 15 * 60 + 50) {
-        throw new Error('อยู่นอกเวลาเช็คชื่อ (เปิดรับ 14:55 – 15:50 น.)');
+      const startParts = String(weekObj.startTime || '14:55').split(':');
+      const endParts = String(weekObj.endTime || '15:50').split(':');
+      const startMin = (Number(startParts[0]) * 60 + Number(startParts[1])) || (14 * 60 + 55);
+      const endMin = (Number(endParts[0]) * 60 + Number(endParts[1])) || (15 * 60 + 50);
+      if (bkk.totalMinutes < startMin || bkk.totalMinutes > endMin) {
+        throw new Error('อยู่นอกเวลาเช็คชื่อ (เปิดรับ ' + (weekObj.startTime || '14:55') + ' – ' + (weekObj.endTime || '15:50') + ' น.)');
       }
       const key = studentId + '_' + weekObj.week;
       upsertRow(shAtt, key, [key, studentId, weekObj.week, 'present', bkk.nowIso, 'self_checkin'], 6);
@@ -430,6 +473,24 @@ function doPost(e) {
         JSON.stringify(a.topicOptions || []), JSON.stringify(a.fields || []),
         a.maxScore, a.isPublished ? 'TRUE' : 'FALSE', a.createdAt
       ], 14);
+      return jsonResponse({ ok: true });
+    }
+
+    if (action === 'saveWeeks') {
+      const weeks = Array.isArray(body.weeks) ? body.weeks : [];
+      shWeeks.clearContents();
+      const rows = [['week', 'date', 'isFreeCredit', 'topic', 'startTime', 'endTime']];
+      weeks.forEach(function (w) {
+        rows.push([
+          Number(w.week) || 1,
+          String(w.date || ''),
+          w.isFreeCredit ? 'TRUE' : 'FALSE',
+          String(w.topic || ''),
+          String(w.startTime || '14:55'),
+          String(w.endTime || '15:50')
+        ]);
+      });
+      shWeeks.getRange(1, 1, rows.length, 6).setValues(rows);
       return jsonResponse({ ok: true });
     }
 

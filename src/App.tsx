@@ -24,6 +24,7 @@ import {
   type AttendanceRecord,
   type BangkokNowInfo,
   type ClassroomStatePayload,
+  type SessionWeek,
   type Student,
   type Submission,
   computeStudentAttendanceSummary,
@@ -76,6 +77,7 @@ export default function App() {
   const confirm = useConfirm();
 
   const [students, setStudents] = useState<Student[]>(STUDENTS);
+  const [weeks, setWeeks] = useState<SessionWeek[]>(SESSION_WEEKS);
   const [assignments, setAssignments] = useState<Assignment[]>(INITIAL_ASSIGNMENTS);
   const [attendance, setAttendance] = useState<Record<string, AttendanceRecord>>(() =>
     buildDefaultAttendanceMap(STUDENTS)
@@ -102,7 +104,11 @@ export default function App() {
   const [selectedStudentId, setSelectedStudentId] = useState<string>('');
   const [showTeacherModal, setShowTeacherModal] = useState(false);
   const [showSheetConfigModal, setShowSheetConfigModal] = useState(false);
-  const [nowBangkok, setNowBangkok] = useState<BangkokNowInfo>(() => getBangkokNowInfo(new Date()));
+  const [nowDate, setNowDate] = useState<Date>(() => new Date());
+  const nowBangkok: BangkokNowInfo = useMemo(
+    () => getBangkokNowInfo(nowDate, weeks),
+    [nowDate, weeks]
+  );
   const [notification, setNotification] = useState<{
     message: string;
     tone: 'success' | 'error';
@@ -151,10 +157,11 @@ export default function App() {
       setWorkspace(res.workspace);
       setAppsScriptHasPin(res.hasTeacherPin);
       setStudents(res.students);
+      setWeeks(res.weeks);
       setAssignments(res.assignments);
       setAttendance(res.attendance);
       setSubmissions(res.submissions);
-      setLastSyncedAt(getBangkokNowInfo(new Date()).timeHHMMSS);
+      setLastSyncedAt(getBangkokNowInfo(new Date(), res.weeks).timeHHMMSS);
       setNeedsAuth(false);
     } catch (err) {
       setWorkspaceWarning(
@@ -174,10 +181,11 @@ export default function App() {
         setWorkspace(ws);
         const snapshot = await fetchClassroomFromSheets(ws.spreadsheetId);
         setStudents(snapshot.students);
+        setWeeks(snapshot.weeks);
         setAssignments(snapshot.assignments);
         setAttendance(snapshot.attendance);
         setSubmissions(snapshot.submissions);
-        setLastSyncedAt(getBangkokNowInfo(new Date()).timeHHMMSS);
+        setLastSyncedAt(getBangkokNowInfo(new Date(), snapshot.weeks).timeHHMMSS);
 
         const eligible = isTeacherUser(email, ws.isSheetOwner);
         setIsTeacherEligible(eligible);
@@ -208,10 +216,11 @@ export default function App() {
     try {
       const snapshot = await fetchClassroomFromSheets(workspace.spreadsheetId);
       setStudents(snapshot.students);
+      setWeeks(snapshot.weeks);
       setAssignments(snapshot.assignments);
       setAttendance(snapshot.attendance);
       setSubmissions(snapshot.submissions);
-      setLastSyncedAt(getBangkokNowInfo(new Date()).timeHHMMSS);
+      setLastSyncedAt(getBangkokNowInfo(new Date(), snapshot.weeks).timeHHMMSS);
       setWorkspaceWarning('');
     } catch (err) {
       if (err instanceof WorkspaceAuthRequiredError) {
@@ -271,7 +280,7 @@ export default function App() {
 
   useEffect(() => {
     const interval = window.setInterval(() => {
-      setNowBangkok(getBangkokNowInfo(new Date()));
+      setNowDate(new Date());
     }, 1000);
     return () => window.clearInterval(interval);
   }, []);
@@ -286,9 +295,11 @@ export default function App() {
       showNotification(`เชื่อมต่อ Google Sheets & Google Drive (${email || 'Google'}) แล้ว`, 'success');
     } catch (err) {
       if (err instanceof UnauthorizedDomainError) {
-        // Guide user cleanly to zero-Firebase Apps Script setup without raw Firebase error
-        setShowSheetConfigModal(true);
-        showNotification(err.message, 'error');
+        setShowTeacherModal(true);
+        showNotification(
+          'โดเมนนี้ต้องเข้าสู่ระบบ Admin ก่อนเพื่อปลดล็อกการตั้งค่า Apps Script',
+          'error'
+        );
       } else {
         const msg = err instanceof Error ? err.message : 'ไม่สามารถเข้าสู่ระบบด้วย Google ได้';
         showNotification(msg, 'error');
@@ -347,12 +358,13 @@ export default function App() {
       setWorkspace(ws);
       const snapshot = await fetchClassroomFromSheets(ws.spreadsheetId);
       setStudents(snapshot.students);
+      setWeeks(snapshot.weeks);
       setAssignments(snapshot.assignments);
       setAttendance(snapshot.attendance);
       setSubmissions(snapshot.submissions);
       setIsTeacherEligible(true);
       setIsTeacher(true);
-      setLastSyncedAt(getBangkokNowInfo(new Date()).timeHHMMSS);
+      setLastSyncedAt(getBangkokNowInfo(new Date(), snapshot.weeks).timeHHMMSS);
       showNotification('สร้างไฟล์ Google Sheet ห้องเรียนใหม่เรียบร้อยแล้ว', 'success');
     } finally {
       setSyncing(false);
@@ -362,7 +374,7 @@ export default function App() {
   const state: ClassroomStatePayload = useMemo(
     () => ({
       students,
-      weeks: SESSION_WEEKS,
+      weeks,
       assignments,
       attendance,
       submissions,
@@ -372,7 +384,7 @@ export default function App() {
       },
       serverNowBangkok: nowBangkok,
     }),
-    [students, assignments, attendance, submissions, nowBangkok]
+    [students, weeks, assignments, attendance, submissions, nowBangkok]
   );
 
   const selectedStudent = useMemo(() => {
@@ -382,7 +394,7 @@ export default function App() {
 
   const selectedStudentStats = useMemo(() => {
     if (!selectedStudent) return null;
-    const att = computeStudentAttendanceSummary(selectedStudent.id, attendance, nowBangkok);
+    const att = computeStudentAttendanceSummary(selectedStudent.id, attendance, nowBangkok, weeks);
     const published = assignments.filter((a) => a.isPublished);
     const maxScore = published.reduce((acc, a) => acc + a.maxScore, 0);
     const earnedScore = published.reduce((acc, a) => {
@@ -411,7 +423,11 @@ export default function App() {
   async function handleQuickCheckIn() {
     if (!selectedStudent) return;
     if (!connectionCtx) {
-      setShowTeacherModal(true);
+      if (isTeacher) {
+        setShowSheetConfigModal(true);
+      } else {
+        showNotification('กรุณาแจ้งครูผู้สอน (Admin) ให้เชื่อมต่อ Google Sheets ก่อนเช็คชื่อ', 'error');
+      }
       return;
     }
 
@@ -430,7 +446,7 @@ export default function App() {
 
     setQuickCheckingIn(true);
     try {
-      const msg = await selfCheckInAction(connectionCtx, selectedStudent.id, students);
+      const msg = await selfCheckInAction(connectionCtx, selectedStudent.id, students, weeks);
       await refreshData();
       showNotification(msg, 'success');
     } catch (err) {
@@ -514,19 +530,46 @@ export default function App() {
               </>
             ) : needsAuth ? (
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowSheetConfigModal(true)}
-                  className="hidden items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 transition-colors hover:bg-emerald-100 sm:inline-flex"
-                >
-                  <FileSpreadsheet className="h-3.5 w-3.5" />
-                  <span>ตั้งค่า Apps Script</span>
-                </button>
-                <GoogleSignInButton
-                  onClick={handleGoogleLogin}
-                  disabled={isLoggingIn}
-                  label={isLoggingIn ? 'กำลังเชื่อมต่อ...' : 'Sign in with Google'}
-                />
+                {isTeacher ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setShowSheetConfigModal(true)}
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 transition-colors hover:bg-emerald-100"
+                    >
+                      <FileSpreadsheet className="h-3.5 w-3.5" />
+                      <span>ตั้งค่า Apps Script</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsTeacher(false);
+                        setIsTeacherEligible(false);
+                        showNotification('ออกจากโหมด Admin แล้ว', 'success');
+                      }}
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-900 transition-colors hover:bg-indigo-100"
+                    >
+                      <LogOut className="h-3.5 w-3.5" />
+                      <span>ออกจาก Admin</span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setShowTeacherModal(true)}
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-gradient-to-r from-slate-900 to-indigo-950 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition-opacity hover:opacity-95"
+                    >
+                      <Shield className="h-3.5 w-3.5" />
+                      <span>เข้าสู่ระบบ Admin</span>
+                    </button>
+                    <GoogleSignInButton
+                      onClick={handleGoogleLogin}
+                      disabled={isLoggingIn}
+                      label={isLoggingIn ? 'กำลังเชื่อมต่อ...' : 'Sign in with Google'}
+                    />
+                  </>
+                )}
               </div>
             ) : (
               <>
@@ -582,37 +625,38 @@ export default function App() {
       <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6 lg:py-8">
         {/* Google Sheets & Google Drive Connection Bar */}
         {connectionMode === 'none' ? (
-          <div className="no-print flex flex-col justify-between gap-4 rounded-2xl border border-blue-200 bg-gradient-to-r from-blue-50 via-indigo-50/80 to-cyan-50 p-4 shadow-xs lg:flex-row lg:items-center">
-            <div className="flex items-start gap-3">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-200 bg-white text-emerald-700 shadow-xs">
-                <FileSpreadsheet className="h-5 w-5" />
-              </div>
-              <div>
-                <div className="text-sm font-bold text-slate-900">
-                  เชื่อมต่อ Google Sheets & Google Drive เพื่อบันทึกข้อมูลทั้งหมด (ไม่ใช้ Firebase)
+          isTeacher ? (
+            <div className="no-print flex flex-col justify-between gap-4 rounded-2xl border border-indigo-200 bg-gradient-to-r from-indigo-50 via-blue-50 to-emerald-50 p-4 shadow-xs lg:flex-row lg:items-center">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-200 bg-white text-emerald-700 shadow-xs">
+                  <FileSpreadsheet className="h-5 w-5" />
                 </div>
-                <p className="mt-0.5 text-xs leading-relaxed text-slate-600">
-                  เลือกเชื่อมต่อผ่าน <strong>Google Apps Script Web App</strong> (ใช้ได้ทุกโดเมนรวมถึง Vercel และนักเรียนส่งงานได้ทันที) หรือกด{' '}
-                  <strong>Sign in with Google</strong> เพื่อเชื่อมต่อตรงกับบัญชีของคุณ
-                </p>
+                <div>
+                  <div className="text-sm font-bold text-slate-900">
+                    โหมด Admin พร้อมตั้งค่าเชื่อมต่อ Google Sheets & Google Drive
+                  </div>
+                  <p className="mt-0.5 text-xs leading-relaxed text-slate-600">
+                    เชื่อมต่อ Google Apps Script Web App หรือเข้าสู่ระบบ Google ของครู เพื่อซิงค์ข้อมูลทั้งหมดลง Google Sheets & Drive
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowSheetConfigModal(true)}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full bg-emerald-700 px-4 py-2.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-emerald-800"
+                >
+                  <FileSpreadsheet className="h-4 w-4" />
+                  <span>ตั้งค่า Apps Script (เว็บจริง)</span>
+                </button>
+                <GoogleSignInButton
+                  onClick={handleGoogleLogin}
+                  disabled={isLoggingIn}
+                  label={isLoggingIn ? 'กำลังเชื่อมต่อ...' : 'Sign in with Google'}
+                />
               </div>
             </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => setShowSheetConfigModal(true)}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full bg-emerald-700 px-4 py-2.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-emerald-800"
-              >
-                <FileSpreadsheet className="h-4 w-4" />
-                <span>ตั้งค่า Apps Script (เว็บจริง)</span>
-              </button>
-              <GoogleSignInButton
-                onClick={handleGoogleLogin}
-                disabled={isLoggingIn}
-                label={isLoggingIn ? 'กำลังเชื่อมต่อ...' : 'Sign in with Google'}
-              />
-            </div>
-          </div>
+          ) : null
         ) : (
           <div className="no-print flex flex-col justify-between gap-3 rounded-2xl border border-emerald-200 bg-gradient-to-r from-emerald-50/80 via-white to-sky-50/80 px-4 py-3 shadow-xs sm:flex-row sm:items-center">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
@@ -668,14 +712,16 @@ export default function App() {
                   )}
                 </>
               )}
-              <button
-                type="button"
-                onClick={() => setShowSheetConfigModal(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 transition-colors hover:bg-indigo-100"
-              >
-                <Settings2 className="h-3.5 w-3.5" />
-                <span>ตั้งค่า / แชร์ลิงก์</span>
-              </button>
+              {isTeacher && (
+                <button
+                  type="button"
+                  onClick={() => setShowSheetConfigModal(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 transition-colors hover:bg-indigo-100"
+                >
+                  <Settings2 className="h-3.5 w-3.5" />
+                  <span>ตั้งค่า / แชร์ลิงก์</span>
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -865,21 +911,23 @@ export default function App() {
               <div className="h-1 bg-gradient-to-r from-emerald-500 to-teal-500" />
               <div className="p-4">
                 <div className="text-xs font-medium text-emerald-800">สถานะเช็คชื่อวันนี้</div>
-                <div
-                  className={`mt-1.5 text-base font-bold ${
-                    nowBangkok.isWithinCheckinWindow ? 'text-emerald-700' : 'text-amber-700'
-                  }`}
-                >
-                  {nowBangkok.isWithinCheckinWindow
-                    ? 'เปิดให้เช็คชื่อ'
-                    : nowBangkok.isThursday
-                      ? 'นอกเวลา 14:55–15:50'
-                      : 'วันอื่นงดเช็คชื่อ'}
+                <div className="mt-1.5 text-base font-bold">
+                  {nowBangkok.isWithinCheckinWindow ? (
+                    <span className="text-emerald-700">เปิดให้เช็คชื่อ</span>
+                  ) : nowBangkok.currentWeek ? (
+                    <span className="text-amber-700">
+                      {nowBangkok.currentWeek.isFreeCredit
+                        ? 'สัปดาห์ฟรีเวลาเรียน'
+                        : `นอกเวลา ${nowBangkok.currentWeek.startTime || '14:55'}–${nowBangkok.currentWeek.endTime || '15:50'}`}
+                    </span>
+                  ) : (
+                    <span className="text-amber-700">วันนี้ยังไม่เปิดเช็คชื่อ</span>
+                  )}
                 </div>
                 <div className="mt-0.5 text-xs text-slate-500">
                   {nowBangkok.currentWeek
                     ? `สัปดาห์ที่ ${nowBangkok.currentWeek.week} (${nowBangkok.currentWeek.thaiLabel})`
-                    : 'เปิดเฉพาะวันพฤหัสบดี'}
+                    : 'พฤหัสบดีหรือวันที่ครูกำหนด'}
                 </div>
               </div>
             </div>
@@ -924,7 +972,12 @@ export default function App() {
             isTeacher={isTeacher}
             connectionCtx={connectionCtx}
             onRefreshData={refreshData}
-            onRequireAuth={() => setShowTeacherModal(true)}
+            onRequireAuth={() =>
+              isTeacher ? setShowSheetConfigModal(true) : setShowTeacherModal(true)
+            }
+            onLocalStudentsChange={setStudents}
+            onLocalAttendanceChange={setAttendance}
+            onLocalWeeksChange={setWeeks}
             onNotify={showNotification}
           />
         )}
@@ -937,7 +990,9 @@ export default function App() {
             isTeacher={isTeacher}
             connectionCtx={connectionCtx}
             onRefreshData={refreshData}
-            onRequireAuth={() => setShowTeacherModal(true)}
+            onRequireAuth={() =>
+              isTeacher ? setShowSheetConfigModal(true) : setShowTeacherModal(true)
+            }
             onNotify={showNotification}
           />
         )}
@@ -958,7 +1013,10 @@ export default function App() {
             isTeacher={isTeacher}
             connectionCtx={connectionCtx}
             onRefreshData={refreshData}
-            onRequireAuth={() => setShowTeacherModal(true)}
+            onRequireAuth={() =>
+              isTeacher ? setShowSheetConfigModal(true) : setShowTeacherModal(true)
+            }
+            onLocalWeeksChange={setWeeks}
             onNotify={showNotification}
           />
         )}
@@ -999,20 +1057,29 @@ export default function App() {
           setIsTeacherEligible(true);
           showNotification('เข้าสู่โหมดครูผู้สอนเรียบร้อยแล้ว', 'success');
         }}
-        onOpenSheetConfig={() => setShowSheetConfigModal(true)}
+        onAuthenticatedLocalAdmin={(message) => {
+          setIsTeacher(true);
+          setIsTeacherEligible(true);
+          showNotification(message, 'success');
+          if (connectionMode === 'none') {
+            setShowSheetConfigModal(true);
+          }
+        }}
       />
 
-      <SheetConfigModal
-        isOpen={showSheetConfigModal}
-        onClose={() => setShowSheetConfigModal(false)}
-        workspace={workspace}
-        connectionMode={connectionMode}
-        onConnectAppsScript={handleConnectAppsScript}
-        onDisconnectAppsScript={handleDisconnectAppsScript}
-        onConnectSheetId={handleConnectSheetId}
-        onCreateNewSheet={handleCreateNewSheet}
-        onNotify={showNotification}
-      />
+      {isTeacher && (
+        <SheetConfigModal
+          isOpen={showSheetConfigModal}
+          onClose={() => setShowSheetConfigModal(false)}
+          workspace={workspace}
+          connectionMode={connectionMode}
+          onConnectAppsScript={handleConnectAppsScript}
+          onDisconnectAppsScript={handleDisconnectAppsScript}
+          onConnectSheetId={handleConnectSheetId}
+          onCreateNewSheet={handleCreateNewSheet}
+          onNotify={showNotification}
+        />
+      )}
     </div>
   );
 }

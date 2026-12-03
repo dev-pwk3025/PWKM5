@@ -24,6 +24,7 @@ import {
 import { buildAppsScriptCodeTemplate } from '../services/appsScriptTemplate';
 import {
   getCustomGoogleClientId,
+  isValidGoogleClientId,
   saveCustomGoogleClientId,
 } from '../services/googleAuth';
 import { useConfirm } from './WorkspaceConfirmModal';
@@ -191,10 +192,18 @@ export const SheetConfigModal: React.FC<SheetConfigModalProps> = ({
   function handleSaveCustomClientId(e: React.FormEvent) {
     e.preventDefault();
     const cleaned = customClientIdInput.trim();
+    if (cleaned && !isValidGoogleClientId(cleaned)) {
+      onNotify(
+        'รูปแบบ OAuth Client ID ไม่ถูกต้อง — ต้องไม่มีช่องว่าง และลงท้ายด้วย .apps.googleusercontent.com',
+        'error'
+      );
+      return;
+    }
     saveCustomGoogleClientId(cleaned || null);
+    setCustomClientIdInput(cleaned);
     onNotify(
       cleaned
-        ? 'บันทึก Google OAuth Client ID แล้ว — กรุณากด Sign in with Google เพื่อใช้งาน'
+        ? 'บันทึก Google OAuth Client ID แล้ว — กรุณากดปุ่มเข้าสู่ระบบด้วย Google เพื่อใช้งาน'
         : 'ล้างค่า Google OAuth Client ID แล้ว',
       'success'
     );
@@ -446,23 +455,52 @@ export const SheetConfigModal: React.FC<SheetConfigModalProps> = ({
 
               <form
                 onSubmit={handleSaveCustomClientId}
-                className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-4"
+                className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4"
               >
                 <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
                   <KeyRound className="h-3.5 w-3.5 text-indigo-600" />
-                  <span>ตัวเลือกเพิ่มเติม: ใช้ Google OAuth Client ID ของคุณเอง (ไม่ผ่าน Firebase)</span>
+                  <span>วิธีแก้ Error 401: invalid_client &amp; จุดกำหนด Google OAuth Client ID</span>
                 </div>
-                <p className="text-[11px] leading-relaxed text-slate-600">
-                  หากสร้าง OAuth Client ID (Web application) ใน Google Cloud Console และเพิ่มโดเมน{' '}
-                  <code className="rounded bg-white px-1 font-mono">{window.location.origin}</code>{' '}
-                  ใน Authorized JavaScript origins แล้ว สามารถนำ Client ID มาวางที่นี่เพื่อล็อกอิน Google โดยตรงได้
-                </p>
+                <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-relaxed text-slate-600">
+                  <li>
+                    ไปที่{' '}
+                    <strong>Google Cloud Console (console.cloud.google.com)</strong> &gt;{' '}
+                    <strong>APIs &amp; Services &gt; Library</strong> แล้วเปิดใช้งาน{' '}
+                    <strong>Google Sheets API</strong> และ <strong>Google Drive API</strong>
+                  </li>
+                  <li>
+                    เข้าเมนู <strong>OAuth consent screen</strong> ตั้งค่าชื่อแอปและเพิ่มอีเมลครูใน{' '}
+                    <strong>Test users</strong> (หากยังไม่ Publish)
+                  </li>
+                  <li>
+                    เข้าเมนู <strong>Credentials &gt; + Create Credentials &gt; OAuth client ID</strong>{' '}
+                    เลือก Application type: <strong>Web application</strong>
+                  </li>
+                  <li>
+                    ในช่อง <strong>Authorized JavaScript origins</strong> ให้เพิ่ม{' '}
+                    <code className="rounded bg-white px-1 font-mono text-indigo-700">
+                      {window.location.origin}
+                    </code>{' '}
+                    แล้วกด Create
+                  </li>
+                  <li>
+                    คัดลอก <strong>Client ID</strong> (ลงท้ายด้วย{' '}
+                    <code className="rounded bg-white px-1 font-mono">.apps.googleusercontent.com</code>)
+                    มาวางในช่องด้านล่าง (หรือตั้งใน Vercel Environment Variable ชื่อ{' '}
+                    <code className="rounded bg-white px-1 font-mono">VITE_GOOGLE_CLIENT_ID</code>)
+                  </li>
+                </ol>
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
+                  <strong>ทางลัดที่ง่ายกว่า:</strong> หากไม่อยากตั้งค่า Google Cloud Console หรือติด{' '}
+                  <code className="font-mono">401: invalid_client</code> ให้สลับไปใช้แท็บ{' '}
+                  <strong>1. Google Apps Script</strong> ด้านบนได้เลย — ไม่ต้องใช้ OAuth Client ID และใช้งานได้ทันทีทุกโดเมน
+                </div>
                 <div className="flex flex-col gap-2 sm:flex-row">
                   <input
                     type="text"
                     value={customClientIdInput}
                     onChange={(e) => setCustomClientIdInput(e.target.value)}
-                    placeholder="xxxx.apps.googleusercontent.com"
+                    placeholder="1234567890-xxxx.apps.googleusercontent.com"
                     className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-blue-600"
                   />
                   <button

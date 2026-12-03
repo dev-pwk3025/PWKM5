@@ -2,9 +2,11 @@ import {
   INITIAL_ASSIGNMENTS,
   SESSION_WEEKS,
   STUDENTS,
+  formatThaiShortLabel,
   getBangkokNowInfo,
   type Assignment,
   type AttendanceRecord,
+  type SessionWeek,
   type Student,
   type Submission,
 } from '../shared/classroomData';
@@ -22,6 +24,7 @@ const TAB_STUDENTS = 'Students';
 const TAB_ATTENDANCE = 'Attendance';
 const TAB_ASSIGNMENTS = 'Assignments';
 const TAB_SUBMISSIONS = 'Submissions';
+const TAB_WEEKS = 'Weeks';
 
 const STUDENTS_HEADERS = ['order', 'id', 'name', 'grade', 'room', 'number'];
 const ATTENDANCE_HEADERS = ['key', 'studentId', 'week', 'status', 'checkedAt', 'source'];
@@ -55,6 +58,7 @@ const SUBMISSIONS_HEADERS = [
   'submittedAt',
   'gradedAt',
 ];
+const WEEKS_HEADERS = ['week', 'date', 'isFreeCredit', 'topic', 'startTime', 'endTime'];
 
 export class WorkspaceAuthRequiredError extends Error {
   constructor(message = 'กรุณาเข้าสู่ระบบด้วย Google เพื่อเชื่อมต่อ Google Sheets และ Google Drive') {
@@ -75,6 +79,7 @@ export interface WorkspaceMetadata {
 
 export interface ClassroomSheetSnapshot {
   students: Student[];
+  weeks: SessionWeek[];
   assignments: Assignment[];
   attendance: Record<string, AttendanceRecord>;
   submissions: Record<string, Submission>;
@@ -371,6 +376,38 @@ function rowToSubmission(row: string[]): Submission | null {
   };
 }
 
+function weekToRow(w: SessionWeek): (string | number | boolean)[] {
+  return [
+    w.week,
+    w.date,
+    w.isFreeCredit ? 'TRUE' : 'FALSE',
+    w.topic,
+    w.startTime || '14:55',
+    w.endTime || '15:50',
+  ];
+}
+
+function rowToWeek(row: string[]): SessionWeek | null {
+  const weekNum = Number(row[0]);
+  const dateStr = String(row[1] ?? '').trim();
+  if (!Number.isFinite(weekNum) || weekNum < 1 || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    return null;
+  }
+  const freeRaw = String(row[2] ?? 'FALSE').trim().toUpperCase();
+  const topic = String(row[3] ?? '').trim() || `สัปดาห์ที่ ${weekNum}`;
+  const startTime = String(row[4] ?? '14:55').trim() || '14:55';
+  const endTime = String(row[5] ?? '15:50').trim() || '15:50';
+  return {
+    week: weekNum,
+    date: dateStr,
+    thaiLabel: formatThaiShortLabel(dateStr),
+    isFreeCredit: freeRaw === 'TRUE' || freeRaw === '1',
+    topic,
+    startTime,
+    endTime,
+  };
+}
+
 export async function ensureClassroomDriveFolder(): Promise<{
   folderId: string;
   folderUrl: string;
@@ -457,7 +494,7 @@ async function ensureRequiredTabsAndSeed(meta: RawSpreadsheetMeta): Promise<Reco
     }
   }
 
-  const requiredTabs = [TAB_STUDENTS, TAB_ATTENDANCE, TAB_ASSIGNMENTS, TAB_SUBMISSIONS];
+  const requiredTabs = [TAB_STUDENTS, TAB_ATTENDANCE, TAB_ASSIGNMENTS, TAB_SUBMISSIONS, TAB_WEEKS];
   const missingTabs = requiredTabs.filter((tab) => !(tab in sheetIds));
 
   if (missingTabs.length > 0) {
@@ -491,7 +528,7 @@ async function ensureRequiredTabsAndSeed(meta: RawSpreadsheetMeta): Promise<Reco
   const checkRes = await googleFetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
       meta.spreadsheetId
-    )}/values:batchGet?ranges=${TAB_STUDENTS}!A1:F2&ranges=${TAB_ATTENDANCE}!A1:F2&ranges=${TAB_ASSIGNMENTS}!A1:N2&ranges=${TAB_SUBMISSIONS}!A1:L2`
+    )}/values:batchGet?ranges=${TAB_STUDENTS}!A1:F2&ranges=${TAB_ATTENDANCE}!A1:F2&ranges=${TAB_ASSIGNMENTS}!A1:N2&ranges=${TAB_SUBMISSIONS}!A1:L2&ranges=${TAB_WEEKS}!A1:F2`
   );
   const checkData = await parseGoogleJson<{
     valueRanges?: Array<{ range?: string; values?: string[][] }>;
@@ -502,6 +539,7 @@ async function ensureRequiredTabsAndSeed(meta: RawSpreadsheetMeta): Promise<Reco
   const attendanceHasData = (vr[1]?.values?.length ?? 0) > 0;
   const assignmentsHasData = (vr[2]?.values?.length ?? 0) > 0;
   const submissionsHasData = (vr[3]?.values?.length ?? 0) > 0;
+  const weeksHasData = (vr[4]?.values?.length ?? 0) > 0;
 
   const updates: Array<{ range: string; values: (string | number | boolean)[][] }> = [];
 
@@ -528,6 +566,12 @@ async function ensureRequiredTabsAndSeed(meta: RawSpreadsheetMeta): Promise<Reco
     updates.push({
       range: `${TAB_SUBMISSIONS}!A1:L1`,
       values: [SUBMISSIONS_HEADERS],
+    });
+  }
+  if (!weeksHasData) {
+    updates.push({
+      range: `${TAB_WEEKS}!A1:F${SESSION_WEEKS.length + 1}`,
+      values: [WEEKS_HEADERS, ...SESSION_WEEKS.map(weekToRow)],
     });
   }
 
@@ -562,6 +606,7 @@ export async function createNewClassroomSpreadsheet(): Promise<WorkspaceMetadata
         { properties: { title: TAB_ATTENDANCE } },
         { properties: { title: TAB_ASSIGNMENTS } },
         { properties: { title: TAB_SUBMISSIONS } },
+        { properties: { title: TAB_WEEKS } },
       ],
     }),
   });
@@ -665,11 +710,19 @@ export async function connectClassroomWorkspace(
 export async function fetchClassroomFromSheets(
   spreadsheetId: string
 ): Promise<ClassroomSheetSnapshot> {
-  const res = await googleFetch(
+  let res = await googleFetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
       spreadsheetId
-    )}/values:batchGet?ranges=${TAB_STUDENTS}!A2:F&ranges=${TAB_ATTENDANCE}!A2:F&ranges=${TAB_ASSIGNMENTS}!A2:N&ranges=${TAB_SUBMISSIONS}!A2:L`
+    )}/values:batchGet?ranges=${TAB_STUDENTS}!A2:F&ranges=${TAB_ATTENDANCE}!A2:F&ranges=${TAB_ASSIGNMENTS}!A2:N&ranges=${TAB_SUBMISSIONS}!A2:L&ranges=${TAB_WEEKS}!A2:F`
   );
+  if (!res.ok) {
+    // Fallback for older sheets without Weeks tab yet
+    res = await googleFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        spreadsheetId
+      )}/values:batchGet?ranges=${TAB_STUDENTS}!A2:F&ranges=${TAB_ATTENDANCE}!A2:F&ranges=${TAB_ASSIGNMENTS}!A2:N&ranges=${TAB_SUBMISSIONS}!A2:L`
+    );
+  }
   const data = await parseGoogleJson<{
     valueRanges?: Array<{ values?: string[][] }>;
   }>(res, 'ไม่สามารถโหลดข้อมูลจาก Google Sheets ได้');
@@ -679,11 +732,24 @@ export async function fetchClassroomFromSheets(
   const rawAttendance = vr[1]?.values ?? [];
   const rawAssignments = vr[2]?.values ?? [];
   const rawSubmissions = vr[3]?.values ?? [];
+  const rawWeeks = vr[4]?.values ?? [];
 
   const students = rawStudents
     .map((row, idx) => rowToStudent(row, idx))
     .filter((s): s is Student => s !== null)
     .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+
+  const weeksMap = new Map<number, SessionWeek>();
+  for (const w of SESSION_WEEKS) {
+    weeksMap.set(w.week, w);
+  }
+  for (const row of rawWeeks) {
+    const parsedWeek = rowToWeek(row);
+    if (parsedWeek) {
+      weeksMap.set(parsedWeek.week, parsedWeek);
+    }
+  }
+  const weeks = Array.from(weeksMap.values()).sort((a, b) => a.week - b.week);
 
   const assignmentsMap = new Map<string, Assignment>();
   for (const a of INITIAL_ASSIGNMENTS) {
@@ -713,7 +779,7 @@ export async function fetchClassroomFromSheets(
     }
   }
 
-  return { students, assignments, attendance, submissions };
+  return { students, weeks, assignments, attendance, submissions };
 }
 
 async function replaceSheetRows(
@@ -852,29 +918,73 @@ export async function teacherDeleteStudent(
   );
 }
 
+export async function teacherReplaceAllStudents(
+  spreadsheetId: string,
+  nextStudents: Student[]
+): Promise<void> {
+  const sorted = [...nextStudents].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  await replaceSheetRows(
+    spreadsheetId,
+    TAB_STUDENTS,
+    'F',
+    STUDENTS_HEADERS,
+    sorted.map(studentToRow)
+  );
+}
+
+export async function teacherSaveWeeks(
+  spreadsheetId: string,
+  weeksList: SessionWeek[]
+): Promise<void> {
+  // Ensure Weeks tab exists before writing
+  const meta = await fetchSpreadsheetMeta(spreadsheetId);
+  const hasWeeksTab = (meta.sheets ?? []).some((s) => s.properties?.title === TAB_WEEKS);
+  if (!hasWeeksTab) {
+    await googleFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}:batchUpdate`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          requests: [{ addSheet: { properties: { title: TAB_WEEKS } } }],
+        }),
+      }
+    );
+  }
+
+  const sorted = [...weeksList].sort((a, b) => a.week - b.week);
+  await replaceSheetRows(
+    spreadsheetId,
+    TAB_WEEKS,
+    'F',
+    WEEKS_HEADERS,
+    sorted.map(weekToRow)
+  );
+}
+
 export async function submitStudentSelfCheckIn(
   spreadsheetId: string,
   studentId: string,
-  studentsList: Student[]
+  studentsList: Student[],
+  weeksList: SessionWeek[] = SESSION_WEEKS
 ): Promise<string> {
   const student = studentsList.find((s) => s.id === studentId);
   if (!student) throw new Error('ไม่พบข้อมูลนักเรียนที่เลือก');
 
-  const nowInfo = getBangkokNowInfo(new Date());
-  if (!nowInfo.isThursday) {
-    throw new Error(
-      `ไม่สามารถเช็คชื่อได้: วันนี้${nowInfo.weekdayThai} เปิดเช็คชื่อเฉพาะวันพฤหัสบดี เวลา 14:55 – 15:50 น.`
-    );
-  }
+  const nowInfo = getBangkokNowInfo(new Date(), weeksList);
   if (!nowInfo.currentWeek) {
-    throw new Error('วันพฤหัสบดีนี้ไม่อยู่ในช่วง 20 สัปดาห์ของตารางชุมนุม');
+    throw new Error(
+      `ไม่สามารถเช็คชื่อได้: วันนี้${nowInfo.weekdayThai} ยังไม่ได้กำหนดเป็นวันเช็คชื่อในตาราง 20 สัปดาห์`
+    );
   }
   if (nowInfo.currentWeek.isFreeCredit) {
     return `สัปดาห์ที่ ${nowInfo.currentWeek.week} (${nowInfo.currentWeek.thaiLabel}) บันทึกมาเรียนฟรีทุกคนแล้ว`;
   }
   if (!nowInfo.isWithinCheckinWindow) {
+    const startLabel = nowInfo.currentWeek.startTime || '14:55';
+    const endLabel = nowInfo.currentWeek.endTime || '15:50';
     throw new Error(
-      `อยู่นอกเวลาเช็คชื่อ (${nowInfo.timeHHMM} น.) — เช็คชื่อได้เฉพาะ 14:55 – 15:50 น.`
+      `อยู่นอกเวลาเช็คชื่อ (${nowInfo.timeHHMM} น.) — เช็คชื่อได้เฉพาะ ${startLabel} – ${endLabel} น.`
     );
   }
 

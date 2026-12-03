@@ -26,12 +26,18 @@ export class UnauthorizedDomainError extends Error {
   }
 }
 
+export function isValidGoogleClientId(value: string): boolean {
+  const cleaned = value.trim();
+  return /^[^\s]+\.apps\.googleusercontent\.com$/i.test(cleaned);
+}
+
 export function getCustomGoogleClientId(): string | null {
   try {
     const envId = (import.meta.env.VITE_GOOGLE_CLIENT_ID || '').trim();
-    if (envId) return envId;
-    const stored = localStorage.getItem(STORAGE_KEY_CUSTOM_GIS_CLIENT_ID);
-    return stored?.trim() || null;
+    if (envId && isValidGoogleClientId(envId)) return envId;
+    const stored = localStorage.getItem(STORAGE_KEY_CUSTOM_GIS_CLIENT_ID)?.trim() || '';
+    if (stored && isValidGoogleClientId(stored)) return stored;
+    return null;
   } catch {
     return null;
   }
@@ -39,8 +45,9 @@ export function getCustomGoogleClientId(): string | null {
 
 export function saveCustomGoogleClientId(clientId: string | null): void {
   try {
-    if (clientId && clientId.trim()) {
-      localStorage.setItem(STORAGE_KEY_CUSTOM_GIS_CLIENT_ID, clientId.trim());
+    const cleaned = clientId?.trim() || '';
+    if (cleaned && isValidGoogleClientId(cleaned)) {
+      localStorage.setItem(STORAGE_KEY_CUSTOM_GIS_CLIENT_ID, cleaned);
     } else {
       localStorage.removeItem(STORAGE_KEY_CUSTOM_GIS_CLIENT_ID);
     }
@@ -139,6 +146,7 @@ async function signInWithPureGis(clientId: string): Promise<{ email: string | nu
               client_id: string;
               scope: string;
               callback: (resp: { access_token?: string; error?: string; error_description?: string }) => void;
+              error_callback?: (err: { type?: string; message?: string }) => void;
             }) => { requestAccessToken: (opts?: { prompt?: string }) => void };
           };
         };
@@ -157,10 +165,30 @@ async function signInWithPureGis(clientId: string): Promise<{ email: string | nu
       scope: [...SCOPES, 'https://www.googleapis.com/auth/userinfo.email'].join(' '),
       callback: (resp) => {
         if (resp.error || !resp.access_token) {
+          const errRaw = `${resp.error || ''} ${resp.error_description || ''}`.toLowerCase();
+          if (errRaw.includes('invalid_client') || errRaw.includes('deleted_client')) {
+            reject(
+              new Error(
+                'ไม่พบ OAuth Client ID นี้ (401: invalid_client) — กรุณาตรวจสอบใน Google Cloud Console > APIs & Services > Credentials > OAuth client ID (Web application) และตรวจว่าลงท้ายด้วย .apps.googleusercontent.com หรือใช้โหมด Google Apps Script แทนได้ทันที'
+              )
+            );
+            return;
+          }
           reject(new Error(resp.error_description || resp.error || 'การขอสิทธิ์ Google ไม่สำเร็จ'));
           return;
         }
         resolve(resp.access_token);
+      },
+      error_callback: (err) => {
+        if (err?.type === 'popup_closed') {
+          reject(new Error('ปิดหน้าต่างเข้าสู่ระบบ Google ก่อนเสร็จสิ้น'));
+          return;
+        }
+        if (err?.type === 'popup_failed_to_open') {
+          reject(new Error('เบราว์เซอร์บล็อกหน้าต่างเข้าสู่ระบบ Google กรุณาอนุญาตป๊อปอัป'));
+          return;
+        }
+        reject(new Error(err?.message || 'การเชื่อมต่อ Google OAuth ไม่สำเร็จ'));
       },
     });
     client.requestAccessToken({ prompt: 'consent' });
